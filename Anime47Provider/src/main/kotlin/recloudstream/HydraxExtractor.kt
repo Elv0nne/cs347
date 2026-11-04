@@ -210,7 +210,38 @@ object HydraxExtractor {
         return result
     }
 
+    // HIỆU NĂNG: cache metadata (đã giải mã) theo videoId trong 10 phút. Mở lại cùng 1 tập,
+    // đổi chất lượng, hoặc chuyển tập rồi quay lại không phải gọi lại trang embed (qua
+    // CloudflareKiller, thường là bước chậm nhất của HY: 0.5-3s).
+    private class CachedMeta(val atMs: Long, val data: Mp4Data)
+    private val metaCache = java.util.concurrent.ConcurrentHashMap<String, CachedMeta>()
+    private const val META_TTL_MS = 10 * 60 * 1000L
+
     private suspend fun fetchMp4Metadata(videoId: String, referer: String): Mp4Data? {
+        val now = System.currentTimeMillis()
+        metaCache[videoId]?.let { if (now - it.atMs < META_TTL_MS) return it.data }
+        // Thử tối đa 2 lần (lỗi mạng thoáng qua là nguyên nhân phổ biến nhất khiến HY "mất")
+        var result: Mp4Data? = null
+        for (attempt in 0..1) {
+            result = try {
+                fetchMp4MetadataUncached(videoId, referer)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logW(TAG) { "fetchMp4Metadata: lần ${attempt + 1} lỗi: ${e.message}" }
+                null
+            }
+            if (result != null) break
+            if (attempt == 0) kotlinx.coroutines.delay(300)
+        }
+        if (result != null) {
+            if (metaCache.size > 32) metaCache.entries.removeAll { now - it.value.atMs >= META_TTL_MS }
+            metaCache[videoId] = CachedMeta(now, result)
+        }
+        return result
+    }
+
+    private suspend fun fetchMp4MetadataUncached(videoId: String, referer: String): Mp4Data? {
         // ĐỔI LẠI: abysscdn.com (domain gốc) dùng dạng query "?v=videoId", khác với
         // dạng path "/videoId" của abyssplayer.com — xem ghi chú tại ABYSS_BASE_URL.
         val embedUrl = "$ABYSS_BASE_URL/?v=$videoId"
@@ -223,14 +254,15 @@ object HydraxExtractor {
                 "User-Agent" to "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
             ),
             interceptor = cloudflareKiller,
-            timeout = 15
+            timeout = 10
         )
         logD(TAG) { "fetchMp4Metadata: HTTP code=${response.code} successful=${response.isSuccessful}" }
         val html = response.text
         logD(TAG) { "fetchMp4Metadata: HTML embed dài ${html.length} ký tự" }
 
-        val doc = org.jsoup.Jsoup.parse(html)
-        val scriptHtml = doc.select("script").map { it.html() }.firstOrNull { it.contains("datas") }
+        // HIỆU NĂNG: không dựng cả cây DOM bằng Jsoup chỉ để tìm 1 chuỗi — regex chạy
+        // thẳng trên HTML (nhanh hơn ~10-50x, ít cấp phát bộ nhớ hơn nhiều).
+        val scriptHtml = if (html.contains("datas")) html else null
         if (scriptHtml == null) {
             Log.e(TAG, "fetchMp4Metadata: THẤT BẠI - không tìm thấy thẻ <script> nào chứa 'datas' (trang embed có thể đã đổi cấu trúc, hoặc bị chặn/redirect). 300 ký tự đầu HTML: ${html.take(300)}")
             return null
@@ -340,6 +372,15 @@ object HydraxExtractor {
             }
         }
 
+        // Làm nóng nguồn chất lượng cao nhất (thường là nguồn được chọn mặc định).
+        sources.filter { it.sub != null && it.size != null && it.res_id != null }
+            .maxByOrNull { it.label?.filter { c -> c.isDigit() }?.toIntOrNull() ?: 0 }
+            ?.let { best ->
+                HydraxInterceptor.warmUp(
+                    "https://${best.sub}.${domain.substringAfter(".")}", md5Id, best.res_id!!, best.size!!
+                )
+            }
+
         logD(TAG) { "getLinks: KẾT THÚC - trả về ${links.size}/${sources.size} link hợp lệ cho videoId=$videoId" }
         return links
     }
@@ -370,10 +411,17 @@ object HydraxInterceptor : Interceptor {
     // không trả lỗi) mà không có timeout, connection đó chiếm giữ mãi 1 thread trong
     // OkHttp dispatcher, dồn lại có thể làm cạn pool và khiến CÁC segment khác (kể cả
     // của video khác đang xem) cũng bị chặn theo dây chuyền.
+    // Client riêng, tinh chỉnh cho tải segment song song: connection pool lớn hơn (giữ kết nối
+    // TLS tới CDN để các segment sau không phải bắt tay lại), HTTP/2 multiplexing, dispatcher
+    // cho phép nhiều request đồng thời tới cùng 1 host (prefetch + đọc hiện tại).
     private val client = OkHttpClient.Builder()
-        .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+        .connectTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
         .readTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
         .writeTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+        .connectionPool(okhttp3.ConnectionPool(10, 5, java.util.concurrent.TimeUnit.MINUTES))
+        .dispatcher(okhttp3.Dispatcher().apply { maxRequests = 32; maxRequestsPerHost = 16 })
+        .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
+        .retryOnConnectionFailure(true)
         .build()
 
     // SỬA LỖI HIỆU NĂNG NGHIÊM TRỌNG NHẤT trong toàn bộ plugin: trước đây
@@ -393,8 +441,28 @@ object HydraxInterceptor : Interceptor {
     // SỬA LỖI (vòng 3): totalSizeCorrectionCache đổi từ Long? sang Mp4Correction? — vì
     // giờ ta cần lưu thêm "mdatInsertOffset" (offset cần CHÈN 8-byte header 'mdat' bị
     // thiếu), không chỉ mỗi con số kích thước file thật như trước.
+    // SỬA LỖI HIỆU NĂNG: ConcurrentHashMap.computeIfAbsent KHÔNG lưu giá trị null, nên với
+    // file bình thường (không cần sửa -> kết quả null) bản cũ dò lại + tải lại segment 0
+    // (2MB) ở MỌI Range request. Bọc kết quả trong CorrectionBox để cache được cả "không cần
+    // sửa", và khoá theo key để 2 request đồng thời không dò trùng nhau.
+    private class CorrectionBox(val value: Mp4Correction?)
     private val totalSizeCorrectionCache =
-        java.util.concurrent.ConcurrentHashMap<String, Mp4Correction?>()
+        java.util.concurrent.ConcurrentHashMap<String, CorrectionBox>()
+    private val correctionLocks = java.util.concurrent.ConcurrentHashMap<String, Any>()
+
+    private fun correctionFor(baseUrl: String, md5Id: Int, resId: Int, size: Long, ahead: Int = PREFETCH_AHEAD): Mp4Correction? {
+        val key = "$baseUrl|$md5Id|$resId|$size"
+        totalSizeCorrectionCache[key]?.let { return it.value }
+        val lock = correctionLocks.computeIfAbsent(key) { Any() }
+        synchronized(lock) {
+            totalSizeCorrectionCache[key]?.let { return it.value }
+            val seg0 = getSegment(baseUrl, md5Id, resId, size, 0, ahead)
+            if (seg0.isEmpty()) return null // lỗi mạng thoáng qua: KHÔNG cache, lần sau dò lại
+            val box = CorrectionBox(detectCorrectTotalSize(baseUrl, md5Id, resId, size, seg0))
+            totalSizeCorrectionCache[key] = box
+            return box.value
+        }
+    }
 
     /**
      * Kết quả dò/sửa cấu trúc MP4 của 1 nguồn video:
@@ -441,23 +509,162 @@ object HydraxInterceptor : Interceptor {
         val mdatInsertOffset: Long? = null
     )
 
-    // HIỆU NĂNG: cache nhỏ, bounded, cho các segment 2MB đã tải — xem ghi chú đầy đủ
-    // tại điểm dùng trong SegmentSource.fetchSegment(). Giới hạn số lượng segment giữ
-    // lại (không phải giới hạn theo byte) để đơn giản và đủ tốt: ExoPlayer thường chỉ
-    // seek qua lại trong phạm vi vài segment gần vị trí hiện tại, không cần cache cả
-    // video (sẽ tốn RAM không cần thiết, đặc biệt với video dài nhiều tiếng).
-    // LinkedHashMap với accessOrder=true tự động đưa entry vừa dùng lên cuối, removeEldestEntry
-    // tự xoá entry cũ nhất khi vượt quá SEGMENT_CACHE_MAX_ENTRIES — cho hành vi LRU chuẩn
-    // mà không cần tự triển khai logic đếm/xoá thủ công. Bọc synchronized vì
-    // LinkedHashMap không thread-safe và nhiều Range request có thể đọc/ghi đồng thời
-    // từ các thread khác nhau của OkHttp dispatcher đang phục vụ ExoPlayer.
-    private const val SEGMENT_CACHE_MAX_ENTRIES = 4
-    private val segmentByteCache = object : LinkedHashMap<String, ByteArray>(
-        SEGMENT_CACHE_MAX_ENTRIES, 0.75f, true
-    ) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ByteArray>?): Boolean {
-            return size > SEGMENT_CACHE_MAX_ENTRIES
+    // ===================== segment cache / prefetch =====================
+    // Cache LRU giới hạn theo BYTE (không phải số entry): ~40MB = 20 segment 2MiB. Đủ để
+    // seek lùi/tiến quanh vị trí hiện tại mà không tải lại, vẫn an toàn cho RAM thiết bị yếu.
+    private const val SEGMENT_CACHE_MAX_BYTES = 40L * 1024 * 1024
+
+    // Số segment tải TRƯỚC (song song) phía sau vị trí đang đọc. 4 x 2MiB = 8MiB đọc trước,
+    // đủ để che độ trễ mạng ở mỗi ranh giới segment mà không phí băng thông.
+    private const val PREFETCH_AHEAD = 6
+
+    private class ByteLruCache(private val maxBytes: Long) {
+        private val map = LinkedHashMap<String, ByteArray>(32, 0.75f, true)
+        private var bytes = 0L
+
+        @Synchronized fun get(key: String): ByteArray? = map[key]
+        @Synchronized fun contains(key: String): Boolean = map.containsKey(key)
+        @Synchronized fun put(key: String, value: ByteArray) {
+            map.put(key, value)?.let { bytes -= it.size }
+            bytes += value.size
+            val iter = map.entries.iterator()
+            while (bytes > maxBytes && map.size > 1 && iter.hasNext()) {
+                val e = iter.next()
+                if (e.key == key) continue
+                bytes -= e.value.size
+                iter.remove()
+            }
         }
+    }
+
+    private val segmentCache = ByteLruCache(SEGMENT_CACHE_MAX_BYTES)
+
+    // Tải segment đang diễn ra (key -> task): 2 nơi cùng cần 1 segment (đọc hiện tại + prefetch,
+    // hoặc 2 Range request song song) chỉ tải MỘT lần.
+    private val inflight = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.FutureTask<ByteArray>>()
+
+    private val fetchExecutor = java.util.concurrent.ThreadPoolExecutor(
+        6, 6, 30, java.util.concurrent.TimeUnit.SECONDS,
+        java.util.concurrent.LinkedBlockingQueue(),
+        java.util.concurrent.ThreadFactory { r -> Thread(r, "hydrax-seg").apply { isDaemon = true } }
+    ).apply { allowCoreThreadTimeOut(true) }
+
+    /**
+     * Làm nóng nguồn sắp phát: mở sẵn kết nối TLS, tải segment 0 (chứa moov) + dò sửa kích
+     * thước NGAY khi có link, trong lúc người dùng còn đang bấm chọn nguồn. Khi player gửi
+     * Range request đầu tiên, mọi thứ đã nằm trong cache -> khởi động gần như tức thì.
+     */
+    fun warmUp(baseUrl: String, md5Id: Int, resId: Int, size: Long) {
+        try {
+            fetchExecutor.execute { runCatching { correctionFor(baseUrl, md5Id, resId, size, ahead = 1) } }
+        } catch (e: java.util.concurrent.RejectedExecutionException) { /* bỏ qua */ }
+    }
+
+    private fun segKey(baseUrl: String, md5Id: Int, resId: Int, serverTotalSize: Long, index: Int) =
+        "$baseUrl|$md5Id|$resId|$serverTotalSize|$index"
+
+    private fun schedule(
+        key: String,
+        inline: Boolean,
+        loader: () -> ByteArray
+    ): java.util.concurrent.FutureTask<ByteArray> {
+        inflight[key]?.let { return it }
+        val task = java.util.concurrent.FutureTask<ByteArray>(java.util.concurrent.Callable {
+            try { loader() } finally { inflight.remove(key) }
+        })
+        val prev = inflight.putIfAbsent(key, task)
+        if (prev != null) return prev
+        if (inline) {
+            task.run()
+        } else {
+            try {
+                fetchExecutor.execute(task)
+            } catch (e: java.util.concurrent.RejectedExecutionException) {
+                inflight.remove(key)
+                task.cancel(false)
+            }
+        }
+        return task
+    }
+
+    /**
+     * Lấy segment [index] (từ cache, từ task đang tải, hoặc tải ngay trên thread gọi) rồi
+     * kích hoạt prefetch [prefetchAhead] segment kế tiếp. Trả về mảng rỗng nếu thất bại.
+     */
+    private fun getSegment(
+        baseUrl: String, md5Id: Int, resId: Int, serverTotalSize: Long,
+        index: Int, prefetchAhead: Int
+    ): ByteArray {
+        val key = segKey(baseUrl, md5Id, resId, serverTotalSize, index)
+        val bytes = segmentCache.get(key) ?: run {
+            val task = schedule(key, inline = true) {
+                downloadSegment(baseUrl, md5Id, resId, serverTotalSize, index, key)
+            }
+            try {
+                task.get(90, java.util.concurrent.TimeUnit.SECONDS)
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw java.io.InterruptedIOException("Hydrax segment $index bị huỷ")
+            } catch (e: Exception) {
+                logW(TAG) { "getSegment: segIndex=$index lỗi: ${e.message}" }
+                ByteArray(0)
+            }
+        }
+        if (bytes.isNotEmpty() && prefetchAhead > 0) {
+            val last = ((serverTotalSize - 1) / FRAGMENT_SIZE).toInt()
+            for (i in (index + 1)..minOf(index + prefetchAhead, last)) {
+                val k = segKey(baseUrl, md5Id, resId, serverTotalSize, i)
+                if (segmentCache.contains(k) || inflight.containsKey(k)) continue
+                schedule(k, inline = false) { downloadSegment(baseUrl, md5Id, resId, serverTotalSize, i, k) }
+            }
+        }
+        return bytes
+    }
+
+    private fun downloadSegment(
+        baseUrl: String, md5Id: Int, resId: Int, serverTotalSize: Long, index: Int, key: String
+    ): ByteArray {
+        segmentCache.get(key)?.let { return it }
+        // Độ dài đúng kỳ vọng (2MiB, hoặc phần dư cho segment cuối) — chỉ cache khi khớp
+        // chính xác để không "đầu độc" cache bằng segment bị cắt cụt.
+        val expectedLen = minOf(FRAGMENT_SIZE, serverTotalSize - index.toLong() * FRAGMENT_SIZE)
+        if (expectedLen <= 0) return ByteArray(0)
+        val path = "/mp4/$md5Id/$resId/$serverTotalSize/$FRAGMENT_SIZE/$index"
+        val segUrl = "$baseUrl/sora/$serverTotalSize/${tokenFor(path, serverTotalSize)}"
+        repeat(3) { attempt ->
+            val result = fetchSegmentOnce(segUrl, index, expectedLen)
+            if (result.isNotEmpty()) {
+                segmentCache.put(key, result)
+                return result
+            }
+            if (attempt < 2) {
+                try { Thread.sleep(200L * (attempt + 1)) } catch (e: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return ByteArray(0)
+                }
+            }
+        }
+        return ByteArray(0)
+    }
+
+    private fun fetchSegmentOnce(segUrl: String, index: Int, expectedLen: Long): ByteArray {
+        return runCatching {
+            val req = Request.Builder().url(segUrl).header("Referer", "https://abysscdn.com/").build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    logW(TAG) { "fetchSegment: segIndex=$index -> HTTP ${resp.code}" }
+                    ByteArray(0)
+                } else {
+                    val bytes = resp.body?.bytes() ?: ByteArray(0)
+                    if (bytes.size.toLong() != expectedLen) {
+                        logW(TAG) { "fetchSegment: segIndex=$index nhận ${bytes.size}B, kỳ vọng ${expectedLen}B -> bỏ" }
+                        ByteArray(0)
+                    } else bytes
+                }
+            }
+        }.onFailure { e ->
+            logW(TAG) { "fetchSegment: segIndex=$index EXCEPTION: ${e.message}" }
+        }.getOrDefault(ByteArray(0))
     }
 
     // Xem ghi chú logD/logW ở HydraxExtractor — áp dụng cùng nguyên tắc cho
@@ -509,10 +716,7 @@ object HydraxInterceptor : Interceptor {
         // Range — dùng chung "totalSizeCorrectionCache" (đã có sẵn, key theo
         // baseUrl|md5Id|resId|declaredSize) nên chỉ tốn 1 lần dò mạng cho toàn bộ phiên
         // phát, y hệt cơ chế cache cũ, không thêm chi phí học ngoài lần đầu.
-        val cacheKey = "$baseUrl|$md5Id|$resId|$size"
-        val correction = totalSizeCorrectionCache.computeIfAbsent(cacheKey) {
-            detectCorrectTotalSize(baseUrl, md5Id, resId, size)
-        }
+        val correction = correctionFor(baseUrl, md5Id, resId, size)
         val effectiveSize = correction?.realTotalSize ?: size
         if (correction != null && correction.realTotalSize != size) {
             logW(TAG) { "intercept: PHÁT HIỆN size khai báo SAI (declared=$size) -> size THẬT=${correction.realTotalSize} (chênh lệch=${correction.realTotalSize - size})" }
@@ -654,20 +858,10 @@ object HydraxInterceptor : Interceptor {
         baseUrl: String,
         md5Id: Int,
         resId: Int,
-        declaredTotalSize: Long
+        declaredTotalSize: Long,
+        seg0: ByteArray
     ): Mp4Correction? {
         return try {
-            val probePath = "/mp4/$md5Id/$resId/$declaredTotalSize/$FRAGMENT_SIZE/0"
-            val probeToken = tokenFor(probePath, declaredTotalSize)
-            val probeUrl = "$baseUrl/sora/$declaredTotalSize/$probeToken"
-            val req = Request.Builder()
-                .url(probeUrl)
-                .header("Referer", "https://abysscdn.com/")
-                .build()
-            val seg0 = client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return null
-                resp.body?.bytes() ?: return null
-            }
             if (seg0.size < 32) return null
 
             val ftypSize = readUInt32BE(seg0, 0)
@@ -1106,7 +1300,7 @@ object HydraxInterceptor : Interceptor {
                     val segmentBytes = fetchSegment(segIndex)
                     if (segmentBytes.isEmpty()) {
                         Log.e(TAG, "SegmentSource.read: THẤT BẠI - fetchSegment(segIndex=$segIndex) trả về rỗng tại currentPos=$currentPos (serverPos=$serverPos) md5Id=$md5Id resId=$resId baseUrl=$baseUrl, dừng stream")
-                        return -1L
+                        throw java.io.IOException("Hydrax: tải segment $segIndex thất bại")
                     }
                     val offsetInSeg = (serverPos - segStart).toInt().coerceIn(0, segmentBytes.size)
                     var lenInSeg = segmentBytes.size - offsetInSeg
@@ -1138,113 +1332,8 @@ object HydraxInterceptor : Interceptor {
         override fun timeout(): Timeout = Timeout.NONE
         override fun close() {}
 
-        private fun fetchSegment(index: Int): ByteArray {
-            // HIỆU NĂNG: SegmentSource CŨ chỉ giữ 1 buffer cho segment ĐANG đọc — mỗi khi
-            // ExoPlayer đóng connection hiện tại và mở 1 SegmentSource MỚI (Range request
-            // mới), dù request mới trỏ vào ĐÚNG segment index vừa tải trước đó (rất phổ
-            // biến: seek lùi/tiến trong cùng cửa sổ 2MB, hoặc ExoPlayer huỷ + mở lại
-            // connection khi buffer đầy rồi cạn), segment 2MB đó bị tải lại HOÀN TOÀN từ
-            // mạng. Tra cache dùng chung cấp HydraxInterceptor trước (key gồm đủ
-            // baseUrl+md5Id+resId+serverTotalSize+segIndex để không đụng giữa các
-            // video/nguồn khác nhau) — chỉ gọi mạng khi thực sự chưa có trong cache.
-            // LƯU Ý: cache key dùng "serverTotalSize" (không gian toạ độ server, KHÔNG
-            // cộng 8 byte) vì đây là kích thước THẬT dùng để tính segIndex/token gọi CDN
-            // — segment tải về từ CDN không liên quan gì tới việc có chèn header hay
-            // không, nên không cần (và không nên) lẫn vào cache key.
-            val cacheKey = "$baseUrl|$md5Id|$resId|$serverTotalSize|$index"
-            val cachedBytes = synchronized(segmentByteCache) { segmentByteCache[cacheKey] }
-            if (cachedBytes != null) {
-                logD(TAG) { "fetchSegment: segIndex=$index CACHE HIT, dùng lại ${cachedBytes.size} byte đã tải trước đó (không gọi mạng)" }
-                return cachedBytes
-            }
-
-            val path = "/mp4/$md5Id/$resId/$serverTotalSize/$FRAGMENT_SIZE/$index"
-            val token = HydraxInterceptor.tokenFor(path, serverTotalSize)
-            val segUrl = "$baseUrl/sora/$serverTotalSize/$token"
-            logD(TAG) { "fetchSegment: segIndex=$index md5Id=$md5Id resId=$resId serverTotalSize=$serverTotalSize url=$segUrl" }
-            val req = Request.Builder()
-                .url(segUrl)
-                .header("Referer", "https://abysscdn.com/")
-                .build()
-
-            // SỬA LỖI GỐC RỄ (cache-poisoning bởi segment bị cắt cụt): trước đây bytes
-            // tải về CHỈ cần "không rỗng" (bytes.isNotEmpty()) là được lưu VĨNH VIỄN vào
-            // segmentByteCache dùng chung cho cả phiên phát. Nếu 1 lần tải bị trục trặc
-            // mạng giữa chừng (CDN đóng kết nối sớm, đứt gói...) và chỉ nhận được VD.
-            // 64KB thay vì đủ kích thước segment thật (2MiB, hoặc phần đuôi ngắn hơn cho
-            // segment cuối), đoạn dữ liệu CỤT đó vẫn được coi là hợp lệ và bị cache lại
-            // — mọi Range request sau này (kể cả sau khi seek) trong SUỐT phần đời còn
-            // lại của cache entry đó đều đọc lại đúng bản CỤT này, làm lệch toàn bộ phép
-            // tính offset phía sau -> nội dung file (đặc biệt nếu rơi vào vùng 'moov')
-            // bị hỏng, có thể sinh ra các giá trị vô nghĩa (vd. bảng chunk-offset trỏ
-            // tới byte cách xa thực tế cả GB) mà ExoPlayer sau đó cố seek tới, gây đúng
-            // lỗi "Range không hợp lệ, overshootRatio quá lớn" quan sát được qua logcat.
-            //
-            // Sửa: tính trước độ dài ĐÚNG kỳ vọng của segment này (2MiB, trừ khi đây là
-            // segment CUỐI thì ngắn hơn theo phần dư thật của serverTotalSize) và CHỈ
-            // cache + trả về bytes khi độ dài khớp chính xác. Nếu lệch, coi như tải thất
-            // bại (trả rỗng) — SegmentSource.read() đã có sẵn logic dừng stream an toàn
-            // cho trường hợp fetchSegment() trả rỗng, tốt hơn nhiều so với âm thầm phát
-            // tán dữ liệu cụt đi khắp phiên phát.
-            val segStart = index.toLong() * FRAGMENT_SIZE
-            val expectedLen = minOf(FRAGMENT_SIZE, serverTotalSize - segStart)
-
-            // Cho phép 1 lần thử lại: giờ 1 lần tải bị cắt cụt do trục trặc mạng thoáng
-            // qua sẽ bị từ chối (không cache) thay vì âm thầm phát tán dữ liệu hỏng —
-            // nhưng nếu không thử lại, chỉ 1 lần chập chờn mạng cũng đủ làm dừng hẳn cả
-            // luồng phát (SegmentSource.read() trả -1 ngay khi fetchSegment rỗng). Thử
-            // lại 1 lần trước khi bỏ cuộc giúp việc "chặt chẽ hơn" ở trên không đánh đổi
-            // bằng trải nghiệm kém đi khi mạng chỉ giật nhẹ 1 nhịp.
-            repeat(2) { attempt ->
-                val result = fetchSegmentOnce(req, segUrl, index, expectedLen, cacheKey)
-                if (result.isNotEmpty()) return result
-                if (attempt == 0) {
-                    logW(TAG) { "fetchSegment: segIndex=$index thất bại lần 1, thử lại lần 2..." }
-                }
-            }
-            return ByteArray(0)
-        }
-
-        private fun fetchSegmentOnce(
-            req: Request,
-            segUrl: String,
-            index: Int,
-            expectedLen: Long,
-            cacheKey: String
-        ): ByteArray {
-            return runCatching {
-                client.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) {
-                        logW(TAG) { "fetchSegment: segIndex=$index -> HTTP ${resp.code} không thành công, url=$segUrl" }
-                        ByteArray(0)
-                    } else {
-                        val bytes = resp.body?.bytes() ?: ByteArray(0)
-                        logD(TAG) { "fetchSegment: segIndex=$index THÀNH CÔNG, nhận ${bytes.size} byte (kỳ vọng $expectedLen byte)" }
-                        if (bytes.size.toLong() != expectedLen) {
-                            Log.e(
-                                TAG,
-                                "fetchSegment: segIndex=$index THẤT BẠI - nhận ${bytes.size} byte nhưng kỳ vọng " +
-                                    "$expectedLen byte (segment bị cắt cụt/thừa do trục trặc mạng) -> KHÔNG cache " +
-                                    "(tránh làm hỏng toàn bộ phiên phát), coi như tải thất bại lần này"
-                            )
-                            ByteArray(0)
-                        } else {
-                            // SỬA LỖI (vòng 6): dữ liệu server được cache NGUYÊN VẸN, KHÔNG
-                            // patch/ghi đè bất kỳ byte nào — việc chèn 8-byte header mdat ảo
-                            // giờ hoàn toàn nằm ở tầng read() (xem nhánh "header ảo" phía
-                            // trên), tách biệt khỏi dữ liệu thật của server. Điều này cũng an
-                            // toàn hơn: segmentByteCache có thể dùng lại cho nhiều
-                            // SegmentSource khác nhau (kể cả những request không cần chèn gì)
-                            // mà không sợ bị lẫn dữ liệu đã bị sửa đổi.
-                            synchronized(segmentByteCache) { segmentByteCache[cacheKey] = bytes }
-                            bytes
-                        }
-                    }
-                }
-            }.onFailure { e ->
-                logW(TAG) { "fetchSegment: segIndex=$index EXCEPTION khi tải segment (url=$segUrl): ${e.message}" }
-            }.getOrDefault(ByteArray(0))
-        }
+        private fun fetchSegment(index: Int): ByteArray =
+            HydraxInterceptor.getSegment(baseUrl, md5Id, resId, serverTotalSize, index, PREFETCH_AHEAD)
 
         // readUInt32BE / tokenFor / md5HexOfDigits / aesCtrEncryptToIso / doubleBase64
         // đã được CHUYỂN LÊN cấp "object HydraxInterceptor" (xem phía trên, gần
