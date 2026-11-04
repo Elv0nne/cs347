@@ -655,7 +655,44 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
             text.contains("jwt expired", ignoreCase = true)
     }
 
+    // HIỆU NĂNG: cache phản hồi API 90s (trang chủ, tìm kiếm, thông tin phim, danh sách tập).
+    // Quay lại trang trước / mở lại phim / gõ lại từ khoá hiện ngay, không gọi mạng. KHÔNG cache
+    // endpoint watch (chứa link stream, có token ngắn hạn).
+    // Cache cookie preflight của server FE (4 phút): phát lại/đổi tập cùng URL không phải
+    // chờ thêm 1 round-trip preflight trước khi trả link cho player.
+    private val feCookieCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, String>>()
+    private fun feCookieGet(url: String): String? =
+        feCookieCache[url]?.takeIf { System.currentTimeMillis() - it.first < 240_000L }?.second
+    private fun feCookiePut(url: String, cookie: String) {
+        if (feCookieCache.size > 64) feCookieCache.clear()
+        feCookieCache[url] = System.currentTimeMillis() to cookie
+    }
+
+    private val apiCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, String>>()
+    private val API_CACHE_TTL_MS = 90_000L
+
+    private fun apiCacheGet(url: String): String? {
+        if (url.contains("/anime/watch/")) return null
+        val hit = apiCache[url] ?: return null
+        return if (System.currentTimeMillis() - hit.first < API_CACHE_TTL_MS) hit.second else null
+    }
+
+    private fun apiCachePut(url: String, text: String) {
+        if (url.contains("/anime/watch/")) return
+        if (apiCache.size > 64) {
+            val now = System.currentTimeMillis()
+            apiCache.entries.removeAll { now - it.value.first >= API_CACHE_TTL_MS }
+            if (apiCache.size > 64) apiCache.clear()
+        }
+        apiCache[url] = System.currentTimeMillis() to text
+    }
+
     private suspend inline fun <reified T> fetchApi(url: String): T {
+        apiCacheGet(url)?.let { cached ->
+            try {
+                return mapper.readValue(cached, object : TypeReference<T>() {})
+            } catch (e: Exception) { /* cache hỏng -> tải lại bình thường */ }
+        }
         logD(TAG) { "fetchApi: GET url=$url" }
         val headers = getAuthHeaders()
         val firstResponse = try {
@@ -717,7 +754,7 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
         }
 
         return try {
-            mapper.readValue(text, object : TypeReference<T>() {})
+            mapper.readValue(text, object : TypeReference<T>() {}).also { apiCachePut(url, text) }
         } catch (e: Exception) {
             Log.e(TAG, "fetchApi: THẤT BẠI - không parse được JSON từ url=$url: ${e.message}. 300 ký tự đầu response: ${text.take(300)}", e)
             throw e
@@ -1188,12 +1225,14 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
         // header trước, chỉ lấy 1 đoạn nhỏ ĐẦU body (đủ để chẩn đoán "#EXTM3U" hay
         // không) qua peek() không tiêu thụ toàn bộ stream, rồi đóng response ngay -
         // không có lý do gì để giữ kết nối mở/đọc hết phần còn lại của playlist.
-        catchNonCancellation({
+        cookieHeader = feCookieGet(url)
+        var preflightOk = false
+        if (cookieHeader == null) catchNonCancellation({
             val preflight = app.get(
                 url,
                 headers = headers,
                 interceptor = interceptor,
-                timeout = 10
+                timeout = 6
             )
             val contentType = preflight.headers["Content-Type"] ?: preflight.headers["content-type"]
             val bodyPreview = runCatching {
@@ -1234,11 +1273,13 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
             } else {
                 logD(TAG) { "loadSingleStream: server=${stream.server_name} preflight KHÔNG có Set-Cookie nào" }
             }
+            preflightOk = true
         }, onError = { e ->
             logW(TAG) { "loadSingleStream: server=${stream.server_name} PREFLIGHT LỖI khi kiểm tra url=$url: ${e.message}" }
         })
 
-        if (cookieHeader != null) {
+        if (preflightOk) feCookiePut(url, cookieHeader ?: "")
+        if (!cookieHeader.isNullOrEmpty()) {
             headers["Cookie"] = cookieHeader as String
             logD(TAG) { "loadSingleStream: server=${stream.server_name} đã gắn header Cookie vào headers cuối cùng gửi cho player: $cookieHeader" }
         }
@@ -1689,7 +1730,8 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
         // chú đầy đủ tại điểm dùng. Có timeout tường minh để tránh 1 fallback request
         // treo vô hạn chiếm giữ thread OkHttp đang xử lý response cho ExoPlayer.
         private val fallbackOkHttpClient = OkHttpClient.Builder()
-            .connectTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
+            .connectionPool(okhttp3.ConnectionPool(6, 5, java.util.concurrent.TimeUnit.MINUTES))
+            .connectTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
             .readTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
             .writeTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
             .build()
