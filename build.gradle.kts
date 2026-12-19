@@ -18,6 +18,9 @@ fun resolvePreReleaseCommitHash(): String {
     val conn = url.openConnection() as HttpURLConnection
     return try {
         conn.setRequestProperty("Accept", "application/vnd.github+json")
+        System.getenv("GITHUB_TOKEN")?.takeIf { it.isNotBlank() }?.let { token ->
+            conn.setRequestProperty("Authorization", "Bearer $token")
+        }
         conn.connectTimeout = 10_000
         conn.readTimeout = 10_000
         val text = conn.inputStream.bufferedReader().readText()

@@ -1134,7 +1134,7 @@ object HydraxInterceptor : Interceptor {
         val prev = inflight.putIfAbsent(key, newSeg)
         if (prev != null) return prev
 
-        val action = {
+        val action: () -> Unit = {
             try {
                 // Re-check cache after winning putIfAbsent (closes handoff race window).
                 val cached = segmentCache.get(key)
