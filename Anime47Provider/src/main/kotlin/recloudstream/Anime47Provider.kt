@@ -1521,21 +1521,21 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
                     val hasMinSync = peeked.request(TS_PACKET_SIZE * 2L + 1L)
                     val pBuf = peeked.buffer
                     if (hasMinSync &&
-                        pBuf.getByte(0L) == 0x47.toByte() &&
-                        pBuf.getByte(TS_PACKET_SIZE.toLong()) == 0x47.toByte() &&
-                        pBuf.getByte(TS_PACKET_SIZE * 2L) == 0x47.toByte()
+                        pBuf[0L] == 0x47.toByte() &&
+                        pBuf[TS_PACKET_SIZE.toLong()] == 0x47.toByte() &&
+                        pBuf[TS_PACKET_SIZE * 2L] == 0x47.toByte()
                     ) {
                         offset = 0
                         peekedBytes = pBuf.size
                         StreamHealthStats.fastPathHits.incrementAndGet()
                     } else if (expectedOffset > 0 && pBuf.size >= PNG_MAGIC.size.toLong() &&
-                        PNG_MAGIC.indices.all { pBuf.getByte(it.toLong()) == PNG_MAGIC[it] }
+                        PNG_MAGIC.indices.all { pBuf[it.toLong()] == PNG_MAGIC[it] }
                     ) {
                         val needed = expectedOffset.toLong() + TS_PACKET_SIZE * 2L + 1L
                         if (peeked.request(needed) &&
-                            pBuf.getByte(expectedOffset.toLong()) == 0x47.toByte() &&
-                            pBuf.getByte(expectedOffset.toLong() + TS_PACKET_SIZE) == 0x47.toByte() &&
-                            pBuf.getByte(expectedOffset.toLong() + TS_PACKET_SIZE * 2L) == 0x47.toByte()
+                            pBuf[expectedOffset.toLong()] == 0x47.toByte() &&
+                            pBuf[expectedOffset.toLong() + TS_PACKET_SIZE] == 0x47.toByte() &&
+                            pBuf[expectedOffset.toLong() + TS_PACKET_SIZE * 2L] == 0x47.toByte()
                         ) {
                             offset = expectedOffset
                             peekedBytes = needed
@@ -1653,7 +1653,7 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
                     val verifyByte: Byte? = runCatching {
                         val verifyPeek = source.peek()
                         try {
-                            if (verifyPeek.request(1L)) verifyPeek.buffer.getByte(0L) else null
+                            if (verifyPeek.request(1L)) verifyPeek.buffer[0L] else null
                         } finally {
                             verifyPeek.close()
                         }
