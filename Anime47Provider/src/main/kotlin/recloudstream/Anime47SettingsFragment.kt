@@ -29,10 +29,19 @@ class Anime47SettingsFragment : PreferenceFragmentCompat() {
             title = "Email"
             val savedEmail = prefs?.getString("anime47_email", "") ?: ""
             summary = if (savedEmail.isBlank()) "Chưa thiết lập" else savedEmail
+            setOnBindEditTextListener { editText ->
+                editText.inputType =
+                    android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS
+                editText.isSingleLine = true
+            }
             setOnPreferenceChangeListener { pref, newValue ->
-                val text = newValue.toString()
-                pref.summary = if (text.isBlank()) "Chưa thiết lập" else text
-                true
+                val trimmed = newValue.toString().trim()
+                prefs?.edit()?.putString("anime47_email", trimmed)?.apply()
+                text = trimmed
+                pref.summary = if (trimmed.isBlank()) "Chưa thiết lập" else trimmed
+                // Clear old session token/cache whenever account changes.
+                Anime47Provider.invalidateCachedSession()
+                false
             }
         }
 
@@ -44,10 +53,12 @@ class Anime47SettingsFragment : PreferenceFragmentCompat() {
             setOnBindEditTextListener { editText ->
                 editText.inputType =
                     android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+                editText.isSingleLine = true
             }
             setOnPreferenceChangeListener { pref, newValue ->
-                val text = newValue.toString()
-                pref.summary = if (text.isBlank()) "Chưa thiết lập" else "********"
+                val textVal = newValue.toString()
+                pref.summary = if (textVal.isBlank()) "Chưa thiết lập" else "********"
+                Anime47Provider.invalidateCachedSession()
                 true
             }
         }
@@ -110,12 +121,13 @@ class Anime47SettingsFragment : PreferenceFragmentCompat() {
             height = ViewGroup.LayoutParams.WRAP_CONTENT
         }
 
-        listView.layoutParams = listView.layoutParams?.apply {
-            width = ViewGroup.LayoutParams.MATCH_PARENT
-            height = ViewGroup.LayoutParams.WRAP_CONTENT
+        listView?.let { lv ->
+            lv.layoutParams = lv.layoutParams?.apply {
+                width = ViewGroup.LayoutParams.MATCH_PARENT
+                height = ViewGroup.LayoutParams.WRAP_CONTENT
+            }
+            lv.isNestedScrollingEnabled = false
+            lv.overScrollMode = View.OVER_SCROLL_NEVER
         }
-
-        listView.isNestedScrollingEnabled = false
-        listView.overScrollMode = View.OVER_SCROLL_NEVER
     }
 }

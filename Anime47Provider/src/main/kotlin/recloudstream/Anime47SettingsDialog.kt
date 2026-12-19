@@ -1,6 +1,5 @@
 package recloudstream
 
-import android.graphics.drawable.ColorDrawable
 import android.os.Bundle
 import android.view.LayoutInflater
 import android.view.View
@@ -11,12 +10,17 @@ import kotlin.math.min
 
 class Anime47SettingsDialog : DialogFragment() {
 
+    private var containerId: Int = View.NO_ID
+
     override fun onCreateView(
         inflater: LayoutInflater,
         container: ViewGroup?,
         savedInstanceState: Bundle?
     ): View {
-        val containerId = View.generateViewId()
+        containerId = savedInstanceState?.getInt(KEY_CONTAINER_ID, View.NO_ID) ?: View.NO_ID
+        if (containerId == View.NO_ID) {
+            containerId = View.generateViewId()
+        }
 
         val frameLayout = FrameLayout(requireContext()).apply {
             id = containerId
@@ -28,11 +32,22 @@ class Anime47SettingsDialog : DialogFragment() {
             )
         }
 
-        childFragmentManager.beginTransaction()
-            .replace(containerId, Anime47SettingsFragment())
-            .commit()
+        if (savedInstanceState == null) {
+            childFragmentManager.beginTransaction()
+                .replace(containerId, Anime47SettingsFragment())
+                .commit()
+        }
 
         return frameLayout
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putInt(KEY_CONTAINER_ID, containerId)
+    }
+
+    companion object {
+        private const val KEY_CONTAINER_ID = "anime47_settings_container_id"
     }
 
     override fun onStart() {

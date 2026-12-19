@@ -14,9 +14,9 @@ import java.net.HttpURLConnection
 // đảm bảo compile-time stub và runtime classes.jar luôn khớp nhau tự động.
 fun resolvePreReleaseCommitHash(): String {
     val fallback = "d4b0843" // dùng nếu API lỗi/rate-limit, tránh build fail hoàn toàn
+    val url = URI("https://api.github.com/repos/Elv0nne/cloudstream/git/ref/tags/pre-release").toURL()
+    val conn = url.openConnection() as HttpURLConnection
     return try {
-        val url = URI("https://api.github.com/repos/Elv0nne/cloudstream/git/ref/tags/pre-release").toURL()
-        val conn = url.openConnection() as HttpURLConnection
         conn.setRequestProperty("Accept", "application/vnd.github+json")
         conn.connectTimeout = 10_000
         conn.readTimeout = 10_000
@@ -31,6 +31,8 @@ fun resolvePreReleaseCommitHash(): String {
         logger.warn("[Anime47Provider] Không lấy được commit hash pre-release qua API (${e.message}), dùng fallback=$fallback. " +
             "Nếu app trên máy KHÔNG phải build từ commit $fallback, hãy build lại khi có mạng để tự động khớp đúng bản.")
         fallback
+    } finally {
+        conn.disconnect()
     }
 }
 

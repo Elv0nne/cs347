@@ -4,7 +4,7 @@
 // build lại project. Hãy đối chiếu với repo mẫu (ví dụ CloudstreamExtensions) và điều
 // chỉnh version/dependency nếu cần.
 
-version = 14 // trùng với "version" trong manifest.json gốc
+version = 15 // tăng từ 14 lên 15 để CloudStream nhận bản cập nhật tối ưu hiệu năng & HY
 
 cloudstream {
     // Mô tả hiển thị trong app CloudStream

@@ -23,8 +23,11 @@ class Anime47Plugin : Plugin() {
         // Cài đặt setting
         this.openSettings = { ctx ->
             val activity = ctx as? AppCompatActivity
-            if (activity != null) {
-                Anime47SettingsDialog().show(activity.supportFragmentManager, "Anime47Settings")
+            if (activity != null && !activity.isFinishing && !activity.isDestroyed) {
+                val fm = activity.supportFragmentManager
+                if (!fm.isStateSaved && fm.findFragmentByTag("Anime47Settings") == null) {
+                    Anime47SettingsDialog().show(fm, "Anime47Settings")
+                }
             } else {
                 Toast.makeText(ctx, "Lỗi: Không thể khởi tạo giao diện cài đặt", Toast.LENGTH_SHORT).show()
             }

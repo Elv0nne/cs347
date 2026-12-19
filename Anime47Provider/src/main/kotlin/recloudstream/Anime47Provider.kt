@@ -100,6 +100,30 @@ private fun toJson(value: Any?): String {
 // phát (có thể hàng trăm lần/phút với bitrate cao chia segment nhỏ), nên đây là hot
 // path đáng kể nhất trong toàn bộ plugin. Dùng logD/logW với lambda để chuỗi chỉ được
 // build khi Log.isLoggable(tag, level) trả về true.
+private val FIRST_INT_REGEX = Regex("\\d+")
+
+/** Pure helper: extracts the first integer (e.g. "12/24" -> 12, "Tập 5" -> 5). */
+internal fun firstIntOrNull(str: String?): Int? =
+    str?.let { FIRST_INT_REGEX.find(it)?.value?.toIntOrNull() }
+
+/** Pure helper: finds the first valid MPEG-TS sync offset (3 consecutive 0x47 bytes spaced 188B apart). */
+internal fun findMpegTsOffset(data: ByteArray): Int {
+    val packetSize = 188
+    val minLen = packetSize * 3
+    if (data.size < minLen) return -1
+
+    val lastValidIndex = data.size - minLen
+    for (i in 0..lastValidIndex) {
+        if (data[i] == 0x47.toByte() &&
+            data[i + packetSize] == 0x47.toByte() &&
+            data[i + packetSize * 2] == 0x47.toByte()
+        ) {
+            return i
+        }
+    }
+    return -1
+}
+
 private inline fun logD(tag: String, message: () -> String) {
     if (Log.isLoggable(tag, Log.DEBUG)) Log.d(tag, message())
 }
@@ -121,23 +145,27 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
     // tự dò từ file JS của site. Port lại từ bản dịch ngược Anime47_5.cs3.
     private val apiBaseUrl = "https://animevui.com/api"
     private val apiFallbacks = listOf("https://animevui.com/api")
+    private val apiBaseMutex = Mutex()
     @Volatile private var resolvedApiBase: String? = null
 
     private suspend fun apiBase(): String {
         resolvedApiBase?.let { return it }
-        for (base in apiFallbacks) {
-            if (probeApi(base)) {
-                Log.d(TAG, "API base = $base")
-                resolvedApiBase = base
-                return base
+        return apiBaseMutex.withLock {
+            resolvedApiBase?.let { return@withLock it }
+            for (base in apiFallbacks) {
+                if (probeApi(base)) {
+                    logD(TAG) { "API base = $base" }
+                    resolvedApiBase = base
+                    return@withLock base
+                }
             }
+            val detected = detectApiBaseFromSite()
+            val result = detected ?: apiBaseUrl
+            logD(TAG) { "API base (tự dò từ site) = $result" }
+            // Chỉ cache khi dò được; nếu không, lần sau thử lại thay vì kẹt vào domain chết.
+            if (detected != null) resolvedApiBase = detected
+            result
         }
-        val detected = detectApiBaseFromSite()
-        val result = detected ?: apiBaseUrl
-        Log.d(TAG, "API base (tự dò từ site) = $result")
-        // Chỉ cache khi dò được; nếu không, lần sau thử lại thay vì kẹt vào domain chết.
-        if (detected != null) resolvedApiBase = detected
-        return result
     }
 
     private suspend fun probeApi(base: String): Boolean {
@@ -233,8 +261,6 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
     // Cả hai request (điểm danh, lưu lịch sử) đều "best effort": lỗi mạng/hết hạn
     // token không được throw ra ngoài, để không làm gián đoạn việc xem phim nếu hệ
     // thống điểm gặp sự cố.
-    private val dailyCheckinDone = AtomicBoolean(false)
-
     // Chặn watch-progress request chồng chéo cho CÙNG 1 episode: GeneratorPlayer đã tự
     // throttle ở phía nó (15s / near-end), nhưng thêm 1 lớp mutex-per-call ở đây để
     // đảm bảo 2 lần gọi onWatchProgress() rất sát nhau (vd. do nhiều episode trong
@@ -252,11 +278,12 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
     // chính (getMainPage/search/load/loadLinks) đã được sửa dùng catchNonCancellation()
     // hoặc rethrow CancellationException tường minh.
     private suspend fun triggerDailyCheckinOnce() {
-        if (!dailyCheckinDone.compareAndSet(false, true)) return
+        if (Session.sharedCheckinDone.get()) return
 
         try {
             val headers = getAuthHeaders()
-            if (!headers.containsKey("Authorization")) return // chưa đăng nhập, bỏ qua
+            if (!headers.containsKey("Authorization")) return // chưa đăng nhập: để lần sau thử lại khi user đã đăng nhập
+            if (!Session.sharedCheckinDone.compareAndSet(false, true)) return
 
             app.get(
                 "${apiBase()}/dcc/info",
@@ -307,7 +334,7 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
     // toàn bộ danh sách — báo cho cả danh sách sẽ làm sai lệch progress_seconds của các tập
     // KHÁC mà user không thực sự xem.
     override suspend fun onWatchProgress(data: String, positionMs: Long, durationMs: Long) {
-        if (durationMs <= 0L) return // tránh chia cho 0 / dữ liệu duration chưa sẵn sàng
+        if (durationMs <= 0L || positionMs <= 0L) return // tránh chia cho 0 / dữ liệu chưa sẵn sàng
 
         val resolvedEpisodeId: Int = try {
             if (data.startsWith("[")) {
@@ -449,11 +476,11 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
     private fun fixUrl(url: String?): String? {
         if (url.isNullOrBlank()) return null
         if (url.contains("via.placeholder.com", ignoreCase = true)) return null
-        if (url.startsWith("http", ignoreCase = true)) return url
+        if (url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true)) return url
         if (url.startsWith("//")) return "https:$url"
 
         val path = if (url.startsWith("/")) url else "/$url"
-        return if (mainUrl.startsWith("http", ignoreCase = true)) {
+        return if (mainUrl.startsWith("http://", ignoreCase = true) || mainUrl.startsWith("https://", ignoreCase = true)) {
             "$mainUrl$path"
         } else {
             "https:$mainUrl$path"
@@ -467,10 +494,7 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
         year: Int? = null,
         episodesStr: String? = null
     ): SearchResponse {
-        val episodes: Int? = episodesStr?.let { str ->
-            val digitsOnly = str.filter { it.isDigit() }
-            digitsOnly.toIntOrNull()
-        }
+        val episodes: Int? = firstIntOrNull(episodesStr)
 
         return newAnimeSearchResponse(title, link, TvType.Anime) {
             this.posterUrl = fixUrl(poster)
@@ -518,33 +542,8 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
         }
     }
 
-    // internal (thay vì private): cho phép unit test gọi trực tiếp hàm này từ module
-    // test cùng package "recloudstream" mà không cần khởi tạo toàn bộ Provider/Android
-    // framework — xem Anime47ProviderTest.kt. Không mở rộng ra ngoài package nên vẫn an
-    // toàn về mặt API công khai của plugin.
-    internal fun findMpegTsOffset(data: ByteArray): Int {
-        val packetSize = 188
-        val minLen = packetSize * 3
-        if (data.size < minLen) return -1
-
-        // SỬA LỖI (off-by-one): giới hạn trên phải là "data.size - minLen" bao gồm cả vị
-        // trí cuối cùng còn đủ chỗ cho 3 gói 188 byte liên tiếp, tức index i thoả
-        // i + minLen <= data.size  =>  i <= data.size - minLen. Bản gốc dùng
-        // "0 until (data.size - minLen)" (loại trừ chặn trên) nên bỏ sót đúng vị trí i =
-        // data.size - minLen — trường hợp dễ gặp nhất là khi offset hợp lệ nằm ở cuối
-        // buffer (ví dụ data.size đúng bằng minLen, tức chỉ có duy nhất 1 vị trí hợp lệ
-        // là i = 0), khiến hàm trả về -1 (không sửa được offset) dù dữ liệu hợp lệ.
-        val lastValidIndex = data.size - minLen
-        for (i in 0..lastValidIndex) {
-            if (data[i] == 0x47.toByte() &&
-                data[i + packetSize] == 0x47.toByte() &&
-                data[i + packetSize * 2] == 0x47.toByte()
-            ) {
-                return i
-            }
-        }
-        return -1
-    }
+    // Delegate to pure top-level helper so unit tests run cleanly without Android mocks.
+    internal fun findMpegTsOffset(data: ByteArray): Int = recloudstream.findMpegTsOffset(data)
 
     // Token từ Anime47 có thời hạn ngắn (JWT hết hạn sau một khoảng thời gian).
     // Trước đây token được cache mãi mãi trong biến instance (cachedToken) và không
@@ -591,7 +590,7 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
                 return@withLock existing
             }
 
-            val email = prefs?.getString("anime47_email", "") ?: ""
+            val email = (prefs?.getString("anime47_email", "") ?: "").trim()
             val password = prefs?.getString("anime47_password", "") ?: ""
 
             if (email.isBlank() || password.isBlank()) {
@@ -600,7 +599,7 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
             }
 
             try {
-                logD(TAG) { "ensureToken: gọi POST $resolvedApiBase/auth/login cho email=$email" }
+                logD(TAG) { "ensureToken: gọi POST ${resolvedApiBase ?: apiBaseUrl}/auth/login" }
                 val body = toJson(LoginRequest(email, password))
                     .toRequestBody("application/json".toMediaTypeOrNull())
 
@@ -622,7 +621,11 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
                 )
                 val newToken = loginResponse.access_token
                 if (!newToken.isNullOrBlank()) {
-                    cachedToken = newToken
+                    val oldToken = Session.sharedCachedToken.getAndSet(newToken)
+                    if (oldToken != newToken) {
+                        // Drop cached API responses from any prior account/guest state.
+                        Session.apiCache.clear()
+                    }
                     logD(TAG) { "ensureToken: login THÀNH CÔNG, đã cập nhật cachedToken (độ dài=${newToken.length})" }
                 } else {
                     Log.e(TAG, "ensureToken: THẤT BẠI - /auth/login trả về access_token rỗng/null. Response 300 ký tự đầu: ${response.text.take(300)}")
@@ -660,31 +663,35 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
     // endpoint watch (chứa link stream, có token ngắn hạn).
     // Cache cookie preflight của server FE (4 phút): phát lại/đổi tập cùng URL không phải
     // chờ thêm 1 round-trip preflight trước khi trả link cho player.
-    private val feCookieCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, String>>()
     private fun feCookieGet(url: String): String? =
-        feCookieCache[url]?.takeIf { System.currentTimeMillis() - it.first < 240_000L }?.second
+        Session.feCookieCache[url]?.takeIf { System.currentTimeMillis() - it.first < 240_000L }?.second
     private fun feCookiePut(url: String, cookie: String) {
-        if (feCookieCache.size > 64) feCookieCache.clear()
-        feCookieCache[url] = System.currentTimeMillis() to cookie
+        val cache = Session.feCookieCache
+        if (cache.size > 64) {
+            val now = System.currentTimeMillis()
+            cache.entries.removeAll { now - it.value.first >= 240_000L }
+            if (cache.size > 64) cache.clear()
+        }
+        cache[url] = System.currentTimeMillis() to cookie
     }
 
-    private val apiCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, String>>()
     private val API_CACHE_TTL_MS = 90_000L
 
     private fun apiCacheGet(url: String): String? {
         if (url.contains("/anime/watch/")) return null
-        val hit = apiCache[url] ?: return null
+        val hit = Session.apiCache[url] ?: return null
         return if (System.currentTimeMillis() - hit.first < API_CACHE_TTL_MS) hit.second else null
     }
 
     private fun apiCachePut(url: String, text: String) {
         if (url.contains("/anime/watch/")) return
-        if (apiCache.size > 64) {
+        val cache = Session.apiCache
+        if (cache.size > 64) {
             val now = System.currentTimeMillis()
-            apiCache.entries.removeAll { now - it.value.first >= API_CACHE_TTL_MS }
-            if (apiCache.size > 64) apiCache.clear()
+            cache.entries.removeAll { now - it.value.first >= API_CACHE_TTL_MS }
+            if (cache.size > 64) cache.clear()
         }
-        apiCache[url] = System.currentTimeMillis() to text
+        cache[url] = System.currentTimeMillis() to text
     }
 
     private suspend inline fun <reified T> fetchApi(url: String): T {
@@ -870,7 +877,7 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
         // người dùng mở 1 trang chi tiết phim) — cùng tinh thần tối ưu đã áp dụng cho
         // cdnFixRegex, tránh chi phí compile regex lặp lại không cần thiết.
         val animeId = animeIdRegex
-            .find(url.trimEnd('/'))
+            .find(url.substringBefore('?').substringBefore('#').trimEnd('/'))
             ?.groupValues
             ?.get(1)
 
@@ -1089,9 +1096,12 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
             }
             logD(TAG) { "loadEpisodeStreams: episodeId=$episodeId nhận được ${streams.size} stream(s): ${streams.map { it.server_name to it.player_type }}" }
 
+            val seenSubtitles = java.util.Collections.newSetFromMap(
+                java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+            )
             val episodeLoaded = coroutineScope {
                 streams.map { stream ->
-                    async { loadSingleStream(stream, referer, loaded, subtitleCallback, callback) }
+                    async { loadSingleStream(stream, referer, loaded, seenSubtitles, subtitleCallback, callback) }
                 }.awaitAll().any { it }
             }
             logD(TAG) { "loadEpisodeStreams: episodeId=$episodeId hoàn tất, episodeLoaded=$episodeLoaded" }
@@ -1118,6 +1128,7 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
         stream: Stream,
         referer: String,
         loaded: AtomicBoolean,
+        seenSubtitles: MutableSet<String>,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
@@ -1130,8 +1141,9 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
 
         fun forwardSubtitles() {
             stream.subtitles?.forEach { subtitle ->
-                if (!subtitle.file.isNullOrBlank()) {
-                    subtitleCallback(SubtitleFile(mapSubtitleLabel(subtitle.label ?: "Vietnamese"), subtitle.file))
+                val file = subtitle.file
+                if (!file.isNullOrBlank() && seenSubtitles.add(file)) {
+                    subtitleCallback(SubtitleFile(mapSubtitleLabel(subtitle.label ?: "Vietnamese"), file))
                 }
             }
         }
@@ -1234,46 +1246,43 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
                 interceptor = interceptor,
                 timeout = 6
             )
-            val contentType = preflight.headers["Content-Type"] ?: preflight.headers["content-type"]
-            val bodyPreview = runCatching {
-                val body = preflight.okhttpResponse.body
-                if (body == null) {
-                    "<không có body>"
-                } else {
-                    val peeked = body.source().peek()
-                    val previewBuffer = Buffer()
-                    var read = 0L
-                    while (read < 200L) {
-                        val n = peeked.read(previewBuffer, 200L - read)
-                        if (n == -1L) break
-                        read += n
+            preflight.okhttpResponse.use { okResp ->
+                if (Log.isLoggable(TAG, Log.DEBUG) || Log.isLoggable(TAG, Log.WARN)) {
+                    val contentType = okResp.header("Content-Type")
+                    val bodyPreview = runCatching {
+                        val body = okResp.body
+                        if (body == null) {
+                            "<không có body>"
+                        } else {
+                            val peeked = body.source().peek()
+                            val previewBuffer = Buffer()
+                            var read = 0L
+                            while (read < 200L) {
+                                val n = peeked.read(previewBuffer, 200L - read)
+                                if (n == -1L) break
+                                read += n
+                            }
+                            runCatching { previewBuffer.readString(Charsets.UTF_8) }
+                                .getOrDefault("<không decode được UTF-8, có thể là binary>")
+                        }
+                    }.getOrDefault("<không đọc được dạng text, có thể là binary>")
+                    logD(TAG) { "loadSingleStream: server=${stream.server_name} PREFLIGHT url=$url -> HTTP code=${okResp.code} Content-Type=$contentType, 200 ký tự đầu: $bodyPreview" }
+                    if (!bodyPreview.trimStart().startsWith("#EXTM3U")) {
+                        logW(TAG) { "loadSingleStream: server=${stream.server_name} PREFLIGHT CẢNH BÁO - response KHÔNG bắt đầu bằng '#EXTM3U'" }
                     }
-                    runCatching { previewBuffer.readString(Charsets.UTF_8) }
-                        .getOrDefault("<không decode được UTF-8, có thể là binary>")
                 }
-            }.getOrDefault("<không đọc được dạng text, có thể là binary>")
-            logD(TAG) { "loadSingleStream: server=${stream.server_name} PREFLIGHT url=$url -> HTTP code=${preflight.code} Content-Type=$contentType, 200 ký tự đầu: $bodyPreview" }
-            if (!bodyPreview.trimStart().startsWith("#EXTM3U")) {
-                logW(TAG) { "loadSingleStream: server=${stream.server_name} PREFLIGHT CẢNH BÁO - response KHÔNG bắt đầu bằng '#EXTM3U', có thể không phải m3u8 hợp lệ -> nguy cơ player lỗi 'Cannot find sync byte'" }
-            }
 
-            // Gom toàn bộ Set-Cookie trả về (có thể nhiều dòng, mỗi dòng 1 cookie) thành
-            // 1 header "Cookie: name1=val1; name2=val2" chuẩn để gửi lại. Dùng
-            // preflight.okhttpResponse (property chuẩn của NiceResponse trong Cloudstream
-            // trỏ tới okhttp3.Response gốc) để chắc chắn có .headers.values("Set-Cookie")
-            // đúng kiểu okhttp3.Headers — tránh phụ thuộc vào wrapper Headers riêng của
-            // Cloudstream (nếu preflight.headers là wrapper, nó có thể không hỗ trợ
-            // values(), chỉ hỗ trợ operator get() trả về 1 giá trị đầu tiên).
-            val setCookies = runCatching {
-                preflight.okhttpResponse.headers.values("Set-Cookie")
-            }.getOrDefault(emptyList())
-            if (setCookies.isNotEmpty()) {
-                cookieHeader = setCookies.joinToString("; ") { it.substringBefore(";") }
-                logD(TAG) { "loadSingleStream: server=${stream.server_name} nhận được ${setCookies.size} Set-Cookie từ preflight -> cookieHeader=$cookieHeader" }
-            } else {
-                logD(TAG) { "loadSingleStream: server=${stream.server_name} preflight KHÔNG có Set-Cookie nào" }
+                val setCookies = runCatching {
+                    okResp.headers.values("Set-Cookie")
+                }.getOrDefault(emptyList())
+                if (setCookies.isNotEmpty()) {
+                    cookieHeader = setCookies.joinToString("; ") { it.substringBefore(";") }
+                    logD(TAG) { "loadSingleStream: server=${stream.server_name} nhận ${setCookies.size} Set-Cookie" }
+                } else {
+                    logD(TAG) { "loadSingleStream: server=${stream.server_name} preflight KHÔNG có Set-Cookie" }
+                }
+                preflightOk = true
             }
-            preflightOk = true
         }, onError = { e ->
             logW(TAG) { "loadSingleStream: server=${stream.server_name} PREFLIGHT LỖI khi kiểm tra url=$url: ${e.message}" }
         })
@@ -1419,22 +1428,24 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
             // luồng dữ liệu ExoPlayer sẽ đọc sau) một đoạn ngắn ở đầu body để xem nội
             // dung thật — phân biệt được các case: m3u8 hợp lệ thật (bắt đầu #EXTM3U),
             // trang lỗi/HTML, JSON báo lỗi từ CDN, hoặc body rỗng/mã hoá lạ.
-            val contentType = response.header("Content-Type") ?: ""
-            if (contentType.contains("mpegurl", ignoreCase = true) || requestUrl.contains("/m3u8/")) {
-                val previewBody = response.body
-                if (previewBody != null) {
-                    try {
-                        val peekedSource = previewBody.source().peek()
-                        val previewBuffer = Buffer()
-                        peekedSource.read(previewBuffer, 300L)
-                        val previewText = runCatching { previewBuffer.readString(Charsets.UTF_8) }
-                            .getOrDefault("<không decode được UTF-8, có thể là binary>")
-                        logD(TAG) { "getVideoInterceptor: url=$requestUrl NỘI DUNG playlist (300 ký tự đầu): $previewText" }
-                    } catch (e: Exception) {
-                        logW(TAG) { "getVideoInterceptor: url=$requestUrl không peek được nội dung body: ${e.message}" }
+            if (Log.isLoggable(TAG, Log.DEBUG)) {
+                val contentType = response.header("Content-Type") ?: ""
+                if (contentType.contains("mpegurl", ignoreCase = true) || requestUrl.contains("/m3u8/")) {
+                    val previewBody = response.body
+                    if (previewBody != null) {
+                        try {
+                            val peekedSource = previewBody.source().peek()
+                            val previewBuffer = Buffer()
+                            peekedSource.read(previewBuffer, 300L)
+                            val previewText = runCatching { previewBuffer.readString(Charsets.UTF_8) }
+                                .getOrDefault("<không decode được UTF-8, có thể là binary>")
+                            Log.d(TAG, "getVideoInterceptor: url=$requestUrl NỘI DUNG playlist (300 ký tự đầu): $previewText")
+                        } catch (e: Exception) {
+                            logW(TAG) { "getVideoInterceptor: url=$requestUrl không peek được nội dung body: ${e.message}" }
+                        }
+                    } else {
+                        logW(TAG) { "getVideoInterceptor: url=$requestUrl response.body() null, không có gì để peek" }
                     }
-                } else {
-                    logW(TAG) { "getVideoInterceptor: url=$requestUrl response.body() null, không có gì để peek" }
                 }
             }
 
@@ -1489,83 +1500,38 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
                     peekedBytes += read
                 }
 
-                val peekedSnapshot = headerBuffer.snapshot()
-                val peekedHex = peekedSnapshot.let { snapshot ->
-                    (0 until minOf(16, snapshot.size)).joinToString(" ") { "%02x".format(snapshot[it]) }
-                }
+                val peekedBytesArray = headerBuffer.readByteArray()
 
-                // LOG LỖI (trước đây chỉ log khi mọi thứ suôn sẻ — không có cách nào biết
-                // qua log khi cơ chế giấu file bị đổi mà KHÔNG đọc kỹ từng dòng log offset).
-                // Kiểm tra rõ ràng 2 điều kiện bất thường và log CẢNH BÁO riêng, tách biệt
-                // khỏi dòng log offset thông thường bên dưới, để lọc log theo "PEEK_SHORT"/
-                // "PEEK_BAD_MAGIC" là thấy ngay khi site đổi cấu trúc:
                 if (peekedBytes < TS_SYNC_PEEK_BYTES) {
-                    // Peek đọc được ÍT HƠN cửa sổ mong muốn (65536 byte) — nghĩa là file/
-                    // segment nhỏ hơn cửa sổ peek (bình thường với segment cuối 1 tập, có
-                    // thể ngắn hơn), HOẶC kết nối bị cắt giữa chừng khi đang peek (bất
-                    // thường, đáng nghi mạng chập chờn). Không tự suy luận nguyên nhân ở
-                    // đây (còn phụ thuộc offset tìm được bên dưới có > 0 hay không) — chỉ
-                    // log sự kiện để đối chiếu.
                     StreamHealthStats.peekShort.incrementAndGet()
-                    logW(TAG) { "getVideoInterceptor: PEEK_SHORT cdnHost=$cdnHost url=$requestUrl chỉ peek được $peekedBytes/$TS_SYNC_PEEK_BYTES byte mong muốn (thiếu ${TS_SYNC_PEEK_BYTES - peekedBytes} byte) -> có thể segment ngắn hơn cửa sổ peek (bình thường) hoặc kết nối bị cắt giữa chừng (bất thường)" }
+                    logW(TAG) { "getVideoInterceptor: PEEK_SHORT cdnHost=$cdnHost url=$requestUrl chỉ peek được $peekedBytes/$TS_SYNC_PEEK_BYTES byte" }
                 }
-                val pngMagic = byteArrayOf(0x89.toByte(), 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)
-                val hasPngMagic = peekedSnapshot.size >= pngMagic.size &&
-                    (0 until pngMagic.size).all { peekedSnapshot[it] == pngMagic[it] }
+                val hasPngMagic = peekedBytesArray.size >= PNG_MAGIC.size &&
+                    PNG_MAGIC.indices.all { peekedBytesArray[it] == PNG_MAGIC[it] }
                 if (!hasPngMagic && peekedBytes > 0) {
-                    // Toàn bộ cơ chế "vỏ bọc PNG giả" hiện tại giả định response LUÔN bắt
-                    // đầu bằng magic header PNG chuẩn (dù nội dung thật là TS). Nếu CDN đổi
-                    // sang định dạng vỏ bọc khác (JPEG, WebP, hoặc bỏ hẳn vỏ bọc), magic
-                    // header sẽ không khớp nữa — đây chính là tín hiệu SỚM NHẤT để biết cơ
-                    // chế giấu file đã đổi, sớm hơn cả việc offset lệch khỏi 22610 (vì có
-                    // thể vỏ bọc mới vẫn tình cờ có 0x47 lặp lại ở vị trí khác).
                     StreamHealthStats.badMagic.incrementAndGet()
-                    logW(TAG) { "getVideoInterceptor: PEEK_BAD_MAGIC cdnHost=$cdnHost url=$requestUrl 8 byte đầu=[${(0 until minOf(8, peekedSnapshot.size)).joinToString(" ") { "%02x".format(peekedSnapshot[it]) }}] KHÔNG khớp magic header PNG chuẩn [89 50 4e 47 0d 0a 1a 0a] -> cơ chế vỏ bọc có thể đã thay đổi, cần kiểm tra lại" }
+                    logW(TAG) { "getVideoInterceptor: PEEK_BAD_MAGIC cdnHost=$cdnHost url=$requestUrl 8 byte đầu=[${(0 until minOf(8, peekedBytesArray.size)).joinToString(" ") { "%02x".format(peekedBytesArray[it]) }}]" }
                 }
 
-                val offset = findMpegTsOffset(headerBuffer.readByteArray())
-                logD(TAG) { "getVideoInterceptor: nonprofit.asia cdnHost=$cdnHost url=$requestUrl đã peek $peekedBytes byte, 16 byte hex đầu=[$peekedHex], offset đồng bộ tìm được=$offset" }
+                val offset = findMpegTsOffset(peekedBytesArray)
+                logD(TAG) {
+                    val peekedHex = (0 until minOf(16, peekedBytesArray.size)).joinToString(" ") { "%02x".format(peekedBytesArray[it]) }
+                    "getVideoInterceptor: nonprofit.asia cdnHost=$cdnHost url=$requestUrl đã peek $peekedBytes byte, 16 byte hex đầu=[$peekedHex], offset=$offset"
+                }
                 StreamHealthStats.nonprofitSegments.incrementAndGet()
                 if (offset > 0) {
                     StreamHealthStats.offsetFoundFirstPeek.incrementAndGet()
                     StreamHealthStats.recordOffset(offset)
                     if (offset != EXPECTED_TS_OFFSET) {
-                        // LỆCH OFFSET GIỮA CÁC CDN: log CẢNH BÁO riêng (không chỉ ghi vào
-                        // distinctOffsets âm thầm) ngay tại thời điểm phát hiện, kèm cdnHost
-                        // để biết CDN con nào đang lệch — nếu chỉ 1-2 CDN lệch trong khi các
-                        // CDN khác vẫn đúng 22610, nhiều khả năng là CDN đó đang thử nghiệm
-                        // cấu trúc mới trước khi áp dụng toàn bộ.
-                        logW(TAG) { "getVideoInterceptor: OFFSET_MISMATCH cdnHost=$cdnHost url=$requestUrl offset=$offset KHÁC với offset mong đợi $EXPECTED_TS_OFFSET -> có thể CDN này đã đổi cấu trúc vỏ bọc PNG giả" }
+                        logW(TAG) { "getVideoInterceptor: OFFSET_MISMATCH cdnHost=$cdnHost url=$requestUrl offset=$offset KHÁC $EXPECTED_TS_OFFSET" }
                     }
                 } else {
                     StreamHealthStats.offsetZero.incrementAndGet()
                 }
                 if (offset <= 0) {
-                    // CHẨN ĐOÁN (phân biệt PNG thật/segment giả trang PNG với trang chặn
-                    // Cloudflare): cả 3 loại nội dung đều có thể mang Content-Type:
-                    // image/png và bắt đầu bằng magic bytes PNG hợp lệ (Cloudflare có thể
-                    // trả trang chặn dưới dạng ảnh render sẵn). Không tìm thấy offset
-                    // MPEG-TS ở 16 byte đầu KHÔNG loại trừ khả năng đây là segment giả
-                    // trang PNG thật (payload TS có thể nằm sau một đoạn PNG "vỏ bọc" dài
-                    // hơn cửa sổ peek hiện tại, hoặc bị bọc thêm 1 lớp khác). Thử tìm dấu
-                    // hiệu text của trang chặn Cloudflare ("cloudflare", "blocked",
-                    // "sorry") ở dạng ISO-8859-1 (an toàn cho binary) trong toàn bộ cửa sổ
-                    // đã peek, để phân biệt rõ 2 khả năng còn lại: (a) đây thực sự là
-                    // trang chặn Cloudflare -> cần retry qua CloudflareKiller/WebView;
-                    // (b) đây là ảnh/segment khác không phải TS -> không có gì để sửa.
-                    val fullPeekedBytes = run {
-                        val rediagBuffer = Buffer()
-                        val rediagPeek = source.peek()
-                        var n = 0L
-                        while (n < TS_SYNC_PEEK_BYTES) {
-                            val r = rediagPeek.read(rediagBuffer, TS_SYNC_PEEK_BYTES - n)
-                            if (r == -1L) break
-                            n += r
-                        }
-                        rediagBuffer.readByteArray()
-                    }
-                    val asIso = String(fullPeekedBytes, Charsets.ISO_8859_1)
-                    val looksLikeCloudflareBlock = listOf("cloudflare", "sorry, you have been blocked", "blocked", "<html").any {
+                    // Reuse the already-peeked buffer instead of re-peeking 64 KiB a second time.
+                    val asIso = String(peekedBytesArray, Charsets.ISO_8859_1)
+                    val looksLikeCloudflareBlock = CLOUDFLARE_BLOCK_MARKERS.any {
                         asIso.contains(it, ignoreCase = true)
                     }
                     if (looksLikeCloudflareBlock) {
@@ -1617,22 +1583,27 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
                                 .header("Sec-Fetch-Site", "cross-site")
                                 .build()
                             fallbackClient.newCall(fallbackReq).execute().use { resp ->
-                                resp.body?.bytes()
+                                if (resp.isSuccessful) resp.body?.bytes() else null
                             }
                         }
                         val fallbackBytes = fallbackResult.getOrNull()
                         if (fallbackBytes != null && fallbackBytes.isNotEmpty()) {
                             val fallbackOffset = findMpegTsOffset(fallbackBytes)
-                            val fallbackHex = (0 until minOf(16, fallbackBytes.size)).joinToString(" ") { "%02x".format(fallbackBytes[it]) }
-                            logD(TAG) { "getVideoInterceptor: nonprofit.asia url=$requestUrl fallback OkHttp thuần trả về ${fallbackBytes.size} byte, 16 byte hex đầu=[$fallbackHex], offset=$fallbackOffset" }
+                            logD(TAG) {
+                                val fallbackHex = (0 until minOf(16, fallbackBytes.size)).joinToString(" ") { "%02x".format(fallbackBytes[it]) }
+                                "getVideoInterceptor: nonprofit.asia url=$requestUrl fallback trả về ${fallbackBytes.size} byte, hex=[$fallbackHex], offset=$fallbackOffset"
+                            }
                             if (fallbackOffset > 0) {
                                 StreamHealthStats.fallbackSucceeded.incrementAndGet()
-                                logD(TAG) { "getVideoInterceptor: nonprofit.asia url=$requestUrl fallback THÀNH CÔNG, tìm thấy segment TS thật -> dùng nội dung fallback thay response gốc" }
+                                logD(TAG) { "getVideoInterceptor: nonprofit.asia url=$requestUrl fallback THÀNH CÔNG, tìm thấy segment TS thật" }
                                 val trimmed = fallbackBytes.copyOfRange(fallbackOffset, fallbackBytes.size)
                                 val fallbackBody = trimmed.toResponseBody(body.contentType())
                                 StreamHealthStats.totalProcessingMs.addAndGet(System.currentTimeMillis() - interceptorStartMs)
                                 StreamHealthStats.maybeLogSummary(TAG)
-                                return@Interceptor response.newBuilder().body(fallbackBody).build()
+                                return@Interceptor response.newBuilder()
+                                    .header("Content-Length", trimmed.size.toString())
+                                    .body(fallbackBody)
+                                    .build()
                             } else {
                                 StreamHealthStats.fallbackFailed.incrementAndGet()
                                 logW(TAG) { "getVideoInterceptor: nonprofit.asia url=$requestUrl fallback CŨNG không tìm được sync-byte -> đây thực sự là nội dung server trả về (không phải do fingerprinting), giữ nguyên response gốc" }
@@ -1752,18 +1723,26 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
         // hiếm mà vỏ bọc còn dài hơn cả ngưỡng mới).
         private const val TS_SYNC_PEEK_BYTES = 65536L
 
+        private val PNG_MAGIC = byteArrayOf(0x89.toByte(), 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)
+        private val CLOUDFLARE_BLOCK_MARKERS = listOf("cloudflare", "sorry, you have been blocked", "blocked", "<html")
+
         // HIỆU NĂNG: biên dịch 1 lần duy nhất thay vì mỗi lần gọi load() (tức mỗi lần
         // người dùng mở 1 trang chi tiết phim).
         private val animeIdRegex = Regex("(\\d+)(?:\\.html|/)?$")
 
         // Dùng chung cho mọi instance (Cloudstream chỉ tạo 1 instance provider trong
-        // thực tế), cho phép Settings vô hiệu hoá token hiện tại mà không cần giữ tham
-        // chiếu tới provider — xem ghi chú đầy đủ tại khai báo "cachedToken" ở trên.
+        // thực tế), cho phép Settings vô hiệu hoá token + cache ngay lập tức khi đổi/xoá tài khoản.
         val sharedCachedToken = java.util.concurrent.atomic.AtomicReference<String?>(null)
+        internal val sharedCheckinDone = AtomicBoolean(false)
+        internal val apiCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, String>>()
+        internal val feCookieCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, String>>()
 
-        /** Gọi khi người dùng xoá thông tin đăng nhập từ màn hình cài đặt. */
+        /** Gọi khi người dùng đổi hoặc xoá thông tin đăng nhập từ màn hình cài đặt. */
         fun invalidateCachedSession() {
             sharedCachedToken.set(null)
+            sharedCheckinDone.set(false)
+            apiCache.clear()
+            feCookieCache.clear()
         }
 
         // THEO DÕI ỔN ĐỊNH DÀI HẠN: getVideoInterceptor() chạy trên nhiều thread OkHttp
