@@ -102,9 +102,10 @@ class Anime47ProviderTest {
     fun `hasValidTsSyncAt validates O(1) sync bytes accurately with bounds checks`() {
         val data = buildValidTsAt(offset = 22610, totalSize = 22610 + 188 * 3)
         assertTrue(hasValidTsSyncAt(data, data.size, 22610))
+        assertTrue(hasValidTsSyncAt(data, 22610 + 188 * 2 + 1, 22610))
+        assertFalse(hasValidTsSyncAt(data, 22610 + 188 * 2, 22610))
         assertFalse(hasValidTsSyncAt(data, data.size, 22609))
         assertFalse(hasValidTsSyncAt(data, data.size, -1))
-        assertFalse(hasValidTsSyncAt(data, data.size - 1, 22610))
         assertFalse(hasValidTsSyncAt(data, 100, 0))
     }
 
