@@ -4,7 +4,7 @@
 // build lại project. Hãy đối chiếu với repo mẫu (ví dụ CloudstreamExtensions) và điều
 // chỉnh version/dependency nếu cần.
 
-version = 15 // tăng từ 14 lên 15 để CloudStream nhận bản cập nhật tối ưu hiệu năng & HY
+version = 16 // HY (multi-domain failover, adaptive prefetch, cancel on seek, zero-copy direct read) + FE (O(1) PeekSource fast-path, transient retry, fallback Cookie/UA)
 
 cloudstream {
     // Mô tả hiển thị trong app CloudStream

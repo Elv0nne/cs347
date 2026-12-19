@@ -26,6 +26,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import okhttp3.Call
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -247,25 +248,51 @@ internal object HydraxCrypto {
 internal class ProgressiveSegment private constructor(
     internal val data: ByteArray,
     initialPublished: Int,
-    initialComplete: Boolean
+    initialComplete: Boolean,
+    @Volatile internal var isPrefetch: Boolean = false
 ) {
     val expectedLen: Int = data.size
+
+    @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
     private val lock = Object()
 
     @Volatile private var publishedLen: Int = initialPublished
     @Volatile private var complete: Boolean = initialComplete
     @Volatile private var failed: Boolean = false
+    @Volatile internal var isUrgent: Boolean = !isPrefetch
+    @Volatile internal var activeCall: Call? = null
 
-    constructor(expectedLen: Int) : this(ByteArray(expectedLen), 0, false)
+    constructor(expectedLen: Int, isPrefetch: Boolean = false) :
+        this(ByteArray(expectedLen), 0, false, isPrefetch)
 
     companion object {
         fun completed(bytes: ByteArray): ProgressiveSegment =
-            ProgressiveSegment(bytes, bytes.size, true)
+            ProgressiveSegment(bytes, bytes.size, true, isPrefetch = false)
     }
 
     val isComplete: Boolean get() = complete
     val isFailed: Boolean get() = failed
     val availableBytes: Int get() = publishedLen
+
+    /** Promotes an in-flight prefetch segment so seek/window changes never cancel it. */
+    fun promoteToUrgent() {
+        isUrgent = true
+        isPrefetch = false
+    }
+
+    /**
+     * Advances [publishedLen] after writing directly into [data] starting at [publishedLen]
+     * (zero-copy single-writer fast path). Safe because only one loader thread writes `[publishedLen..expectedLen)`.
+     */
+    fun advancePublished(newEnd: Int) {
+        val clamped = minOf(newEnd, expectedLen)
+        if (clamped <= publishedLen) return
+        synchronized(lock) {
+            if (complete || failed || clamped <= publishedLen) return
+            publishedLen = clamped
+            lock.notifyAll()
+        }
+    }
 
     /** Publishes bytes from [src] covering logical range `[streamOffset, streamOffset + count)`. */
     fun publish(src: ByteArray, srcOffset: Int, count: Int, streamOffset: Int) {
@@ -289,6 +316,7 @@ internal class ProgressiveSegment private constructor(
         synchronized(lock) {
             if (failed || publishedLen != expectedLen) return false
             complete = true
+            activeCall = null
             lock.notifyAll()
             return true
         }
@@ -298,6 +326,7 @@ internal class ProgressiveSegment private constructor(
         synchronized(lock) {
             if (complete) return
             failed = true
+            activeCall = null
             lock.notifyAll()
         }
     }
@@ -346,6 +375,92 @@ internal class ByteLruCache(private val maxBytes: Long) {
             bytes -= e.value.size
             iter.remove()
         }
+    }
+}
+
+/**
+ * Lightweight EWMA throughput & adaptive prefetch calculator + CDN host health tracker.
+ * Pure Kotlin so it is directly unit-testable on the JVM.
+ */
+internal class AdaptivePrefetchController(
+    private val minAhead: Int = 2,
+    private val defaultAhead: Int = 4,
+    private val maxAhead: Int = 6
+) {
+    @Volatile private var ewmaBytesPerSec: Double = 0.0
+
+    @Synchronized
+    fun recordTransfer(bytes: Long, durationMs: Long) {
+        if (bytes <= 0L || durationMs <= 0L) return
+        val sample = (bytes.toDouble() * 1000.0) / durationMs.toDouble()
+        ewmaBytesPerSec = if (ewmaBytesPerSec <= 0.0) {
+            sample
+        } else {
+            ewmaBytesPerSec * 0.65 + sample * 0.35
+        }
+    }
+
+    fun currentAhead(): Int {
+        val bps = ewmaBytesPerSec
+        return when {
+            bps <= 0.0 -> defaultAhead
+            bps < 1_500_000.0 -> minAhead       // < 1.5 MB/s: protect foreground segment
+            bps < 4_000_000.0 -> defaultAhead   // 1.5–4 MB/s: balanced 8 MiB buffer
+            else -> maxAhead                     // > 4 MB/s: 12 MiB buffer for stutter-free seeking
+        }
+    }
+
+    fun estimatedBytesPerSec(): Double = ewmaBytesPerSec
+}
+
+/**
+ * Pure-Kotlin CDN host health & failover selector.
+ * Tracks consecutive errors + EWMA download time so dead/slow Abyss backup domains are bypassed.
+ */
+internal class HostHealthTracker {
+    private class Stats(
+        @Volatile var consecutiveFailures: Int = 0,
+        @Volatile var lastFailureMs: Long = 0L,
+        @Volatile var ewmaMs: Double = 0.0
+    )
+
+    private val statsMap = ConcurrentHashMap<String, Stats>()
+    private val failureCooldownMs = 30_000L
+
+    private fun statsFor(baseUrl: String): Stats =
+        statsMap[baseUrl] ?: Stats().let { statsMap.putIfAbsent(baseUrl, it) ?: it }
+
+    fun recordSuccess(baseUrl: String, durationMs: Long) {
+        val s = statsFor(baseUrl)
+        s.consecutiveFailures = 0
+        if (durationMs > 0L) {
+            val prev = s.ewmaMs
+            s.ewmaMs = if (prev <= 0.0) durationMs.toDouble() else prev * 0.7 + durationMs.toDouble() * 0.3
+        }
+    }
+
+    fun recordFailure(baseUrl: String, nowMs: Long = System.currentTimeMillis()) {
+        val s = statsFor(baseUrl)
+        s.consecutiveFailures = minOf(s.consecutiveFailures + 1, 10)
+        s.lastFailureMs = nowMs
+    }
+
+    /** Orders candidate base URLs: healthy & fastest first, cooling down recently failed hosts last. */
+    fun orderCandidates(candidates: List<String>, nowMs: Long = System.currentTimeMillis()): List<String> {
+        if (candidates.size <= 1) return candidates
+        return candidates.withIndex().sortedWith(
+            compareBy<IndexedValue<String>> { (_, url) ->
+                val s = statsMap[url]
+                if (s != null && s.consecutiveFailures > 0 && nowMs - s.lastFailureMs < failureCooldownMs) {
+                    s.consecutiveFailures
+                } else {
+                    0
+                }
+            }.thenBy { (_, url) ->
+                val s = statsMap[url]
+                if (s != null && s.ewmaMs > 0.0) s.ewmaMs else 1_000_000.0
+            }.thenBy { (idx, _) -> idx }
+        ).map { it.value }
     }
 }
 
@@ -859,11 +974,15 @@ object HydraxExtractor {
             return emptyList()
         }
 
-        val rawDomain = mp4.domains?.firstOrNull { !it.isNullOrBlank() } ?: run {
+        val validDomains = mp4.domains?.filterNotNull().orEmpty()
+            .map { HydraxPure.normalizeBaseDomain(it) }
+            .filter { it.isNotBlank() }
+            .distinct()
+        if (validDomains.isEmpty()) {
             Log.e(TAG, "getLinks: DỪNG - không có domain hợp lệ trong mp4.domains=${mp4.domains}")
             return emptyList()
         }
-        val baseDomain = HydraxPure.normalizeBaseDomain(rawDomain)
+        val primaryDomain = validDomains.first()
 
         val validSources = mp4.sources?.filterNotNull().orEmpty()
             .filter { !it.sub.isNullOrBlank() && it.size != null && it.size > 0L && it.res_id != null }
@@ -877,10 +996,14 @@ object HydraxExtractor {
         val displayBaseName = serverName?.takeIf { it.isNotBlank() } ?: "$providerName HY"
 
         val links = validSources.map { source ->
-            val baseUrl = "https://${source.sub}.$baseDomain"
+            val primaryBaseUrl = "https://${source.sub}.$primaryDomain"
             val size = source.size!!
             val resId = source.res_id!!
-            val relayUrl = buildRelayUrl(baseUrl, md5Id, resId, size)
+            // Register all Abyss backup domains for seamless CDN failover during playback.
+            val allBaseUrls = validDomains.map { d -> "https://${source.sub}.$d" }
+            HydraxInterceptor.registerDomainPool(primaryBaseUrl, md5Id, resId, size, allBaseUrls)
+
+            val relayUrl = buildRelayUrl(primaryBaseUrl, md5Id, resId, size)
             val quality = source.label?.filter { it.isDigit() }?.toIntOrNull() ?: Qualities.Unknown.value
 
             newExtractorLink(
@@ -898,7 +1021,7 @@ object HydraxExtractor {
         // Pre-warm only segment 0 (TLS handshake + moov header) of the highest-quality link.
         validSources.firstOrNull()?.let { best ->
             HydraxInterceptor.warmUp(
-                "https://${best.sub}.$baseDomain", md5Id, best.res_id!!, best.size!!
+                "https://${best.sub}.$primaryDomain", md5Id, best.res_id!!, best.size!!
             )
         }
 
@@ -930,33 +1053,71 @@ object HydraxInterceptor : Interceptor {
 
     private const val TAG = "HydraxInterceptor"
     private const val FRAGMENT_SIZE = HydraxPure.FRAGMENT_SIZE
-    private const val SEGMENT_CACHE_MAX_BYTES = 40L * 1024 * 1024 // ~20 × 2 MiB segments
-    private const val PREFETCH_AHEAD = 4 // 8 MiB ahead without starving current segment
     private const val MAX_CORRECTION_CACHE = 64
+    private const val MAX_DOMAIN_POOL_CACHE = 64
     private const val STREAM_READ_BUF_BYTES = 32 * 1024
     private const val SEGMENT_WAIT_TIMEOUT_MS = 45_000L
 
+    // Auto-scale LRU segment cache to device JVM heap: 32 MiB low / 48 MiB mid / 64 MiB high.
+    private val segmentCacheMaxBytes: Long = run {
+        val heapMb = Runtime.getRuntime().maxMemory() / (1024L * 1024L)
+        when {
+            heapMb <= 192L -> 32L * 1024 * 1024
+            heapMb <= 384L -> 48L * 1024 * 1024
+            else -> 64L * 1024 * 1024
+        }
+    }
+
     private val client = OkHttpClient.Builder()
-        .connectTimeout(8, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS)
+        .connectTimeout(6, TimeUnit.SECONDS)
+        .readTimeout(12, TimeUnit.SECONDS)
         .writeTimeout(10, TimeUnit.SECONDS)
-        .connectionPool(ConnectionPool(12, 5, TimeUnit.MINUTES))
+        .connectionPool(ConnectionPool(16, 5, TimeUnit.MINUTES))
         .dispatcher(Dispatcher().apply { maxRequests = 32; maxRequestsPerHost = 12 })
         .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
         .retryOnConnectionFailure(true)
         .build()
 
-    // ===================== MP4 correction cache =====================
+    // Multi-domain failover pool & adaptive throughput controller.
+    private val domainPoolCache = object : LinkedHashMap<String, List<String>>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<String>>?): Boolean =
+            size > MAX_DOMAIN_POOL_CACHE
+    }
+    private val hostHealth = HostHealthTracker()
+    private val adaptivePrefetch = AdaptivePrefetchController(minAhead = 2, defaultAhead = 4, maxAhead = 6)
+
+    fun registerDomainPool(primaryBaseUrl: String, md5Id: Int, resId: Int, size: Long, allBaseUrls: List<String>) {
+        if (allBaseUrls.size <= 1) return
+        val key = videoKey(primaryBaseUrl, md5Id, resId, size)
+        synchronized(domainPoolCache) {
+            domainPoolCache[key] = allBaseUrls
+        }
+    }
+
+    private fun candidateBaseUrlsFor(primaryBaseUrl: String, md5Id: Int, resId: Int, size: Long): List<String> {
+        val key = videoKey(primaryBaseUrl, md5Id, resId, size)
+        val pool = synchronized(domainPoolCache) { domainPoolCache[key] } ?: return listOf(primaryBaseUrl)
+        return hostHealth.orderCandidates(pool)
+    }
+
+    // ===================== MP4 correction cache (LRU) =====================
 
     private class CorrectionBox(val value: HydraxPure.Mp4Correction?)
 
-    private val totalSizeCorrectionCache = ConcurrentHashMap<String, CorrectionBox>()
+    private val totalSizeCorrectionCache = object : LinkedHashMap<String, CorrectionBox>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CorrectionBox>?): Boolean =
+            size > MAX_CORRECTION_CACHE
+    }
     private val correctionLocks = ConcurrentHashMap<String, Any>()
 
     private fun videoKey(baseUrl: String, md5Id: Int, resId: Int, size: Long): String =
         "$baseUrl|$md5Id|$resId|$size"
 
     private fun segKey(vKey: String, index: Int): String = "$vKey|$index"
+
+    private fun correctionGet(key: String): CorrectionBox? = synchronized(totalSizeCorrectionCache) {
+        totalSizeCorrectionCache[key]
+    }
 
     private fun correctionFor(
         baseUrl: String,
@@ -966,12 +1127,12 @@ object HydraxInterceptor : Interceptor {
         isWarmUp: Boolean = false
     ): HydraxPure.Mp4Correction? {
         val key = videoKey(baseUrl, md5Id, resId, size)
-        totalSizeCorrectionCache[key]?.let { return it.value }
+        correctionGet(key)?.let { return it.value }
 
         val lock = correctionLocks[key] ?: Any().let { correctionLocks.putIfAbsent(key, it) ?: it }
         return try {
             synchronized(lock) {
-                totalSizeCorrectionCache[key]?.let { return@synchronized it.value }
+                correctionGet(key)?.let { return@synchronized it.value }
 
                 val seg0 = getOrStartSegment(
                     baseUrl, md5Id, resId, size, index = 0,
@@ -1000,18 +1161,17 @@ object HydraxInterceptor : Interceptor {
     }
 
     private fun cacheCorrection(key: String, correction: HydraxPure.Mp4Correction?) {
-        if (totalSizeCorrectionCache.size >= MAX_CORRECTION_CACHE) {
-            totalSizeCorrectionCache.clear()
+        synchronized(totalSizeCorrectionCache) {
+            totalSizeCorrectionCache[key] = CorrectionBox(correction)
         }
-        totalSizeCorrectionCache[key] = CorrectionBox(correction)
     }
 
     // ===================== Segment cache / progressive streaming / priority prefetch =====================
 
-    private val segmentCache = ByteLruCache(SEGMENT_CACHE_MAX_BYTES)
+    private val segmentCache = ByteLruCache(segmentCacheMaxBytes)
     private val inflight = ConcurrentHashMap<String, ProgressiveSegment>()
 
-    // Tracks active playback focus so stale prefetches from before a seek are skipped immediately.
+    // Tracks active playback focus so stale prefetches from before a seek are cancelled immediately.
     @Volatile private var activeVideoKey: String? = null
     @Volatile private var activeSegIndex: Int = -1
     private val taskSeq = AtomicLong(0L)
@@ -1073,8 +1233,14 @@ object HydraxInterceptor : Interceptor {
         val key = segKey(vKey, index)
 
         if (prefetchAhead > 0) {
+            val prevKey = activeVideoKey
+            val prevIdx = activeSegIndex
             activeVideoKey = vKey
             activeSegIndex = index
+            // Free full pipe immediately when user seeks far away or switches videos.
+            if (prevKey != null && (prevKey != vKey || kotlin.math.abs(index - prevIdx) > 2)) {
+                cancelStalePrefetches(vKey, index, prefetchAhead)
+            }
         }
 
         val seg = segmentCache.get(key)?.let { ProgressiveSegment.completed(it) } ?: run {
@@ -1089,6 +1255,22 @@ object HydraxInterceptor : Interceptor {
         }
 
         return seg
+    }
+
+    private fun cancelStalePrefetches(newVKey: String, newIdx: Int, ahead: Int) {
+        val prefix = "$newVKey|"
+        for ((k, seg) in inflight) {
+            if (seg.isUrgent || !seg.isPrefetch) continue
+            val isStale = if (!k.startsWith(prefix)) {
+                true
+            } else {
+                val segIdx = k.substring(prefix.length).toIntOrNull()
+                segIdx == null || segIdx < newIdx || segIdx > newIdx + ahead + 1
+            }
+            if (isStale) {
+                seg.activeCall?.cancel()
+            }
+        }
     }
 
     private fun schedulePrefetch(
@@ -1129,10 +1311,16 @@ object HydraxInterceptor : Interceptor {
         inline: Boolean,
         isPrefetch: Boolean = false
     ): ProgressiveSegment {
-        inflight[key]?.let { return it }
-        val newSeg = ProgressiveSegment(expectedLen)
+        inflight[key]?.let { existing ->
+            if (!isPrefetch) existing.promoteToUrgent()
+            return existing
+        }
+        val newSeg = ProgressiveSegment(expectedLen, isPrefetch = isPrefetch)
         val prev = inflight.putIfAbsent(key, newSeg)
-        if (prev != null) return prev
+        if (prev != null) {
+            if (!isPrefetch) prev.promoteToUrgent()
+            return prev
+        }
 
         val action: () -> Unit = {
             try {
@@ -1141,11 +1329,11 @@ object HydraxInterceptor : Interceptor {
                 if (cached != null) {
                     newSeg.publish(cached, 0, cached.size, 0)
                     newSeg.markComplete()
-                } else if (isPrefetch && isStalePrefetch(vKey, index)) {
+                } else if (isPrefetch && !newSeg.isUrgent && isStalePrefetch(vKey, index)) {
                     // User already seeked away or switched videos; skip network call entirely.
                     newSeg.markFailed()
                 } else {
-                    downloadSegmentProgressive(baseUrl, md5Id, resId, serverTotalSize, index, key, newSeg)
+                    downloadSegmentProgressive(baseUrl, md5Id, resId, serverTotalSize, index, vKey, key, newSeg)
                 }
             } finally {
                 inflight.remove(key, newSeg)
@@ -1178,7 +1366,7 @@ object HydraxInterceptor : Interceptor {
         if (curKey != vKey) return true
         val curIdx = activeSegIndex
         if (curIdx < 0) return false
-        return targetIdx < curIdx || targetIdx > curIdx + PREFETCH_AHEAD + 1
+        return targetIdx < curIdx || targetIdx > curIdx + adaptivePrefetch.currentAhead() + 1
     }
 
     private fun downloadSegmentProgressive(
@@ -1187,83 +1375,142 @@ object HydraxInterceptor : Interceptor {
         resId: Int,
         serverTotalSize: Long,
         index: Int,
+        vKey: String,
         key: String,
         target: ProgressiveSegment
     ) {
         val expectedLen = target.expectedLen
         val path = "/mp4/$md5Id/$resId/$serverTotalSize/$FRAGMENT_SIZE/$index"
-        val segUrl = "$baseUrl/sora/$serverTotalSize/${HydraxCrypto.segmentToken(path, serverTotalSize)}"
-        val readBuf = ByteArray(STREAM_READ_BUF_BYTES)
+        val token = HydraxCrypto.segmentToken(path, serverTotalSize)
+        val candidates = candidateBaseUrlsFor(baseUrl, md5Id, resId, serverTotalSize)
 
-        repeat(3) { attempt ->
-            val ok = streamSegmentOnce(segUrl, index, expectedLen, readBuf, target)
-            if (ok && target.markComplete()) {
+        val maxAttempts = maxOf(3, candidates.size)
+        repeat(maxAttempts) { attempt ->
+            // Abort immediately if this prefetch became stale while downloading or waiting to retry.
+            if (target.isPrefetch && !target.isUrgent && isStalePrefetch(vKey, index)) {
+                target.markFailed()
+                return
+            }
+            val candidateBase = candidates[attempt % candidates.size]
+            val segUrl = "$candidateBase/sora/$serverTotalSize/$token"
+            val startedMs = System.currentTimeMillis()
+            val outcome = streamSegmentOnce(segUrl, index, expectedLen, target)
+            val elapsedMs = System.currentTimeMillis() - startedMs
+            if (outcome == StreamOutcome.OK && target.markComplete()) {
+                hostHealth.recordSuccess(candidateBase, elapsedMs)
+                adaptivePrefetch.recordTransfer(expectedLen.toLong(), elapsedMs)
                 // Insert into cache before inflight.remove() so concurrent callers never double-download.
                 segmentCache.put(key, target.data)
                 return
             }
-            if (Thread.currentThread().isInterrupted) {
+            hostHealth.recordFailure(candidateBase)
+            if (outcome == StreamOutcome.ABORTED_STALE || Thread.currentThread().isInterrupted) {
                 target.markFailed()
                 return
             }
-            if (attempt < 2) {
-                try {
-                    Thread.sleep(150L * (attempt + 1))
-                } catch (_: InterruptedException) {
-                    Thread.currentThread().interrupt()
-                    target.markFailed()
-                    return
+            // On permanent 403/404/410 with no untried backup host, fail fast instead of stalling.
+            if (outcome == StreamOutcome.PERMANENT_ERROR && attempt + 1 >= candidates.size) {
+                target.markFailed()
+                return
+            }
+            if (attempt < maxAttempts - 1) {
+                // Switching straight to a backup CDN needs minimal backoff; same-host retry backs off slightly.
+                val hasFreshHost = attempt + 1 < candidates.size
+                val delayMs = when {
+                    hasFreshHost -> 0L
+                    outcome == StreamOutcome.RATE_LIMITED -> 250L * (attempt + 1)
+                    else -> 120L * (attempt + 1)
+                }
+                if (delayMs > 0L) {
+                    try {
+                        Thread.sleep(delayMs)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        target.markFailed()
+                        return
+                    }
                 }
             }
         }
         target.markFailed()
     }
 
+    private enum class StreamOutcome { OK, RETRYABLE_ERROR, RATE_LIMITED, PERMANENT_ERROR, ABORTED_STALE }
+
     private fun streamSegmentOnce(
         segUrl: String,
         index: Int,
         expectedLen: Int,
-        readBuf: ByteArray,
         target: ProgressiveSegment
-    ): Boolean {
+    ): StreamOutcome {
         return try {
             val req = Request.Builder()
                 .url(segUrl)
                 .header("Referer", "https://abysscdn.com/")
                 .header("Accept-Encoding", "identity")
                 .build()
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    hyLogW(TAG) { "streamSegment: segIndex=$index -> HTTP ${resp.code}" }
-                    return false
-                }
-                val body = resp.body ?: return false
-                val declaredLen = body.contentLength()
-                if (declaredLen >= 0L && declaredLen != expectedLen.toLong()) {
-                    hyLogW(TAG) { "streamSegment: segIndex=$index Content-Length=$declaredLen != expected=$expectedLen -> bỏ" }
-                    return false
-                }
-                val input = body.byteStream()
-                var totalRead = 0
-                while (true) {
-                    val n = input.read(readBuf)
-                    if (n == -1) break
-                    if (totalRead + n > expectedLen) {
-                        hyLogW(TAG) { "streamSegment: segIndex=$index vượt quá expectedLen=$expectedLen -> bỏ" }
-                        return false
+            val call = client.newCall(req)
+            target.activeCall = call
+            try {
+                call.execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        hyLogW(TAG) { "streamSegment: segIndex=$index -> HTTP ${resp.code}" }
+                        return when (resp.code) {
+                            429, 503 -> StreamOutcome.RATE_LIMITED
+                            403, 404, 410 -> StreamOutcome.PERMANENT_ERROR
+                            else -> StreamOutcome.RETRYABLE_ERROR
+                        }
                     }
-                    target.publish(readBuf, 0, n, totalRead)
-                    totalRead += n
+                    val body = resp.body ?: return StreamOutcome.RETRYABLE_ERROR
+                    val declaredLen = body.contentLength()
+                    if (declaredLen >= 0L && declaredLen != expectedLen.toLong()) {
+                        hyLogW(TAG) { "streamSegment: segIndex=$index Content-Length=$declaredLen != expected=$expectedLen -> bỏ" }
+                        return StreamOutcome.RETRYABLE_ERROR
+                    }
+                    val input = body.byteStream()
+                    var totalRead = 0
+                    var scratchBuf: ByteArray? = null
+                    while (true) {
+                        if (target.isPrefetch && !target.isUrgent && call.isCanceled()) {
+                            return StreamOutcome.ABORTED_STALE
+                        }
+                        val avail = target.availableBytes
+                        if (totalRead >= avail) {
+                            // Zero-copy fast path: read directly from socket into target.data!
+                            val maxChunk = minOf(STREAM_READ_BUF_BYTES, expectedLen - totalRead)
+                            if (maxChunk <= 0) {
+                                // Peek for unexpected trailing bytes
+                                if (input.read() != -1) return StreamOutcome.RETRYABLE_ERROR
+                                break
+                            }
+                            val n = input.read(target.data, totalRead, maxChunk)
+                            if (n == -1) break
+                            totalRead += n
+                            target.advancePublished(totalRead)
+                        } else {
+                            // Retry overlap path: read into scratch buffer so already-published bytes stay immutable.
+                            val buf = scratchBuf ?: ByteArray(STREAM_READ_BUF_BYTES).also { scratchBuf = it }
+                            val n = input.read(buf, 0, minOf(buf.size, avail - totalRead))
+                            if (n == -1) break
+                            totalRead += n
+                        }
+                    }
+                    if (totalRead != expectedLen) {
+                        hyLogW(TAG) { "streamSegment: segIndex=$index ngắn hơn kỳ vọng ($totalRead/$expectedLen)" }
+                        return StreamOutcome.RETRYABLE_ERROR
+                    }
+                    StreamOutcome.OK
                 }
-                if (totalRead != expectedLen) {
-                    hyLogW(TAG) { "streamSegment: segIndex=$index ngắn hơn kỳ vọng ($totalRead/$expectedLen)" }
-                    return false
-                }
-                true
+            } finally {
+                if (target.activeCall === call) target.activeCall = null
             }
         } catch (e: Exception) {
+            if (target.isPrefetch && !target.isUrgent && e is IOException) {
+                hyLogD(TAG) { "streamSegment: segIndex=$index prefetch cancelled/aborted: ${e.message}" }
+                return StreamOutcome.ABORTED_STALE
+            }
             hyLogW(TAG) { "streamSegment: segIndex=$index EXCEPTION: ${e.message}" }
-            false
+            StreamOutcome.RETRYABLE_ERROR
         }
     }
 
@@ -1449,7 +1696,7 @@ object HydraxInterceptor : Interceptor {
             if (seg == null || segIndex != activeSegIndex || posInSeg != activeSegOffset || activeSegOffset >= activeSegLimit) {
                 seg = getOrStartSegment(
                     baseUrl, md5Id, resId, serverTotalSize, segIndex,
-                    prefetchAhead = PREFETCH_AHEAD, inline = false
+                    prefetchAhead = adaptivePrefetch.currentAhead(), inline = false
                 )
                 if (seg == null) {
                     Log.e(TAG, "SegmentSource.read: segIndex=$segIndex ngoài phạm vi (serverPos=$serverPos serverTotalSize=$serverTotalSize)")

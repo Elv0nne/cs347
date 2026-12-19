@@ -315,4 +315,71 @@ class HydraxExtractorTest {
         val correction = (result as HydraxPure.DetectionResult.Corrected).correction
         assertEquals(556L, correction.realTotalSize)
     }
+
+    // ===================== Round 2: Zero-copy, promotion, adaptive prefetch, failover =====================
+
+    @Test
+    fun `ProgressiveSegment advancePublished streams zero-copy and promoteToUrgent clears prefetch flag`() {
+        val seg = ProgressiveSegment(1024, isPrefetch = true)
+        assertTrue(seg.isPrefetch)
+        assertFalse(seg.isUrgent)
+        seg.promoteToUrgent()
+        assertFalse(seg.isPrefetch)
+        assertTrue(seg.isUrgent)
+
+        val woken = CountDownLatch(1)
+        val seenAvail = AtomicInteger(0)
+        Thread {
+            seenAvail.set(seg.awaitMoreThan(0, 5000L))
+            woken.countDown()
+        }.start()
+
+        Thread.sleep(20)
+        seg.data[0] = 0x42
+        seg.data[1] = 0x43
+        seg.advancePublished(2)
+        assertTrue(woken.await(2, TimeUnit.SECONDS))
+        assertEquals(2, seenAvail.get())
+        assertEquals(0x42.toByte(), seg.data[0])
+        assertEquals(0x43.toByte(), seg.data[1])
+    }
+
+    @Test
+    fun `AdaptivePrefetchController scales window with EWMA throughput`() {
+        val ctrl = AdaptivePrefetchController(minAhead = 2, defaultAhead = 4, maxAhead = 6)
+        assertEquals(4, ctrl.currentAhead()) // no samples yet
+
+        // Slow network: 500 KB/s
+        ctrl.recordTransfer(500_000L, 1000L)
+        assertEquals(2, ctrl.currentAhead())
+
+        // Fast network samples push EWMA > 4 MB/s
+        repeat(6) { ctrl.recordTransfer(6_000_000L, 1000L) }
+        assertEquals(6, ctrl.currentAhead())
+    }
+
+    @Test
+    fun `HostHealthTracker routes around failed hosts and prefers fastest healthy host`() {
+        val tracker = HostHealthTracker()
+        val a = "https://s1.a.com"
+        val b = "https://s1.b.com"
+        val c = "https://s1.c.com"
+        val all = listOf(a, b, c)
+
+        val now = 100_000L
+        // Initial order preserved
+        assertEquals(all, tracker.orderCandidates(all, now))
+
+        // Host a fails, host c is faster than host b
+        tracker.recordFailure(a, now)
+        tracker.recordSuccess(b, 800L)
+        tracker.recordSuccess(c, 250L)
+        assertEquals(listOf(c, b, a), tracker.orderCandidates(all, now + 1000L))
+
+        // Host a recovers after cooldown expires
+        val afterCooldown = now + 60_000L
+        val orderedAfter = tracker.orderCandidates(all, afterCooldown)
+        assertEquals(c, orderedAfter.first())
+        assertTrue(orderedAfter.contains(a))
+    }
 }

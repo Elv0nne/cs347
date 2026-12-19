@@ -106,18 +106,30 @@ private val FIRST_INT_REGEX = Regex("\\d+")
 internal fun firstIntOrNull(str: String?): Int? =
     str?.let { FIRST_INT_REGEX.find(it)?.value?.toIntOrNull() }
 
+private const val TS_PACKET_SIZE = 188
+private const val TS_MIN_SYNC_LEN = TS_PACKET_SIZE * 3
+
+/** Pure helper: O(1) verification that 3 consecutive MPEG-TS sync bytes (0x47) exist at [offset]. */
+internal fun hasValidTsSyncAt(data: ByteArray, validLen: Int, offset: Int): Boolean {
+    if (offset < 0 || offset + TS_PACKET_SIZE * 2 >= validLen || offset + TS_PACKET_SIZE * 2 >= data.size) {
+        return false
+    }
+    return data[offset] == 0x47.toByte() &&
+        data[offset + TS_PACKET_SIZE] == 0x47.toByte() &&
+        data[offset + TS_PACKET_SIZE * 2] == 0x47.toByte()
+}
+
+/** Pure helper: returns true for transient HTTP codes worth one fast retry on idempotent GETs. */
+internal fun isTransientHttpCode(code: Int): Boolean =
+    code == 429 || code == 502 || code == 503 || code == 504
+
 /** Pure helper: finds the first valid MPEG-TS sync offset (3 consecutive 0x47 bytes spaced 188B apart). */
 internal fun findMpegTsOffset(data: ByteArray): Int {
-    val packetSize = 188
-    val minLen = packetSize * 3
-    if (data.size < minLen) return -1
+    if (data.size < TS_MIN_SYNC_LEN) return -1
 
-    val lastValidIndex = data.size - minLen
+    val lastValidIndex = data.size - TS_MIN_SYNC_LEN
     for (i in 0..lastValidIndex) {
-        if (data[i] == 0x47.toByte() &&
-            data[i + packetSize] == 0x47.toByte() &&
-            data[i + packetSize * 2] == 0x47.toByte()
-        ) {
+        if (hasValidTsSyncAt(data, data.size, i)) {
             return i
         }
     }
@@ -1247,26 +1259,23 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
                 timeout = 6
             )
             preflight.okhttpResponse.use { okResp ->
-                if (Log.isLoggable(TAG, Log.DEBUG) || Log.isLoggable(TAG, Log.WARN)) {
+                if (Log.isLoggable(TAG, Log.DEBUG)) {
                     val contentType = okResp.header("Content-Type")
                     val bodyPreview = runCatching {
                         val body = okResp.body
-                        if (body == null) {
-                            "<không có body>"
-                        } else {
-                            val peeked = body.source().peek()
-                            val previewBuffer = Buffer()
-                            var read = 0L
-                            while (read < 200L) {
-                                val n = peeked.read(previewBuffer, 200L - read)
-                                if (n == -1L) break
-                                read += n
-                            }
-                            runCatching { previewBuffer.readString(Charsets.UTF_8) }
-                                .getOrDefault("<không decode được UTF-8, có thể là binary>")
+                        val peeked = body.source().peek()
+                        val previewBuffer = Buffer()
+                        var read = 0L
+                        while (read < 200L) {
+                            val n = peeked.read(previewBuffer, 200L - read)
+                            if (n == -1L) break
+                            read += n
                         }
+                        peeked.close()
+                        runCatching { previewBuffer.readString(Charsets.UTF_8) }
+                            .getOrDefault("<không decode được UTF-8, có thể là binary>")
                     }.getOrDefault("<không đọc được dạng text, có thể là binary>")
-                    logD(TAG) { "loadSingleStream: server=${stream.server_name} PREFLIGHT url=$url -> HTTP code=${okResp.code} Content-Type=$contentType, 200 ký tự đầu: $bodyPreview" }
+                    Log.d(TAG, "loadSingleStream: server=${stream.server_name} PREFLIGHT url=$url -> HTTP code=${okResp.code} Content-Type=$contentType, 200 ký tự đầu: $bodyPreview")
                     if (!bodyPreview.trimStart().startsWith("#EXTM3U")) {
                         logW(TAG) { "loadSingleStream: server=${stream.server_name} PREFLIGHT CẢNH BÁO - response KHÔNG bắt đầu bằng '#EXTM3U'" }
                     }
@@ -1288,9 +1297,10 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
         })
 
         if (preflightOk) feCookiePut(url, cookieHeader ?: "")
-        if (!cookieHeader.isNullOrEmpty()) {
-            headers["Cookie"] = cookieHeader as String
-            logD(TAG) { "loadSingleStream: server=${stream.server_name} đã gắn header Cookie vào headers cuối cùng gửi cho player: $cookieHeader" }
+        val resolvedCookie = cookieHeader
+        if (!resolvedCookie.isNullOrEmpty()) {
+            headers["Cookie"] = resolvedCookie
+            logD(TAG) { "loadSingleStream: server=${stream.server_name} đã gắn header Cookie vào headers cuối cùng gửi cho player: $resolvedCookie" }
         }
 
         // SỬA LỖI (structured concurrency + thiếu log lỗi FE): trước đây đoạn này
@@ -1404,6 +1414,20 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
             // hoặc hay timeout hơn các CDN khác, sẽ lộ ra qua việc lọc log theo "cdnHost=".
             val proceedStartMs = System.currentTimeMillis()
             var response = chain.proceed(request)
+            // Fast single retry for transient CDN edge errors (429/502/503/504) on idempotent GETs.
+            if (isTransientHttpCode(response.code) && request.method.equals("GET", ignoreCase = true)) {
+                val failedCode = response.code
+                response.close()
+                StreamHealthStats.transientRetries.incrementAndGet()
+                logW(TAG) { "getVideoInterceptor: HTTP $failedCode từ host=${request.url.host}, retry nhanh 1 lần sau 120ms" }
+                try {
+                    Thread.sleep(120L)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw IOException("Interrupted during FE retry")
+                }
+                response = chain.proceed(request)
+            }
             val proceedMs = System.currentTimeMillis() - proceedStartMs
             val requestUrl = request.url.toString()
             val cdnHost = request.url.host
@@ -1480,43 +1504,78 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
             }
 
             try {
-                // HIỆU NĂNG (real fix): bản trước gọi body.bytes() — tải TOÀN BỘ segment/
-                // file vào RAM chỉ để cắt bỏ vài byte rác ở đầu (offset đồng bộ MPEG-TS),
-                // rồi mới trả cho player. Với các CDN nonprofit.asia phục vụ file lớn (vài
-                // chục MB trở lên), điều này vừa tốn RAM vừa làm player phải chờ tải xong
-                // 100% mới bắt đầu decode — triệt tiêu hoàn toàn lợi ích của streaming
-                // (đúng vấn đề mà HydraxInterceptor.SegmentSource ở trên đã xử lý). Sửa:
-                // chỉ "peek" (đọc không tiêu thụ) một cửa sổ nhỏ ở đầu source để tìm offset,
-                // sau đó skip() đúng số byte rác đó trên source thật rồi trả thẳng phần
-                // source còn lại (chưa đọc) cho player — dữ liệu được stream liên tục,
-                // không buffer toàn bộ vào bộ nhớ.
+                // ZERO-COPY O(1) FAST-PATH:
+                // Instead of blocking for 64 KiB + copying a ByteArray + scanning 22,610 bytes on
+                // every segment, check unwrapped TS (offset 0, 377B) or the last known PNG-wrapper
+                // offset for this CDN host (typically 22,610 -> waits only 22.4 KiB, 0B allocated,
+                // 3 byte checks). Falls back to the full 64 KiB scan only on mismatch.
                 val source = body.source()
-                val peeked = source.peek()
-                val headerBuffer = Buffer()
+                val expectedOffset = lastGoodOffsetByHost[cdnHost] ?: EXPECTED_TS_OFFSET
+                var offset = -1
+                var peekedBytesArray: ByteArray? = null
                 var peekedBytes = 0L
-                while (peekedBytes < TS_SYNC_PEEK_BYTES) {
-                    val read = peeked.read(headerBuffer, TS_SYNC_PEEK_BYTES - peekedBytes)
-                    if (read == -1L) break
-                    peekedBytes += read
+
+                val peeked = source.peek()
+                try {
+                    // Check raw unwrapped MPEG-TS (needs only 377 bytes)
+                    val hasMinSync = peeked.request(TS_PACKET_SIZE * 2L + 1L)
+                    val pBuf = peeked.buffer
+                    if (hasMinSync &&
+                        pBuf.getByte(0L) == 0x47.toByte() &&
+                        pBuf.getByte(TS_PACKET_SIZE.toLong()) == 0x47.toByte() &&
+                        pBuf.getByte(TS_PACKET_SIZE * 2L) == 0x47.toByte()
+                    ) {
+                        offset = 0
+                        peekedBytes = pBuf.size
+                        StreamHealthStats.fastPathHits.incrementAndGet()
+                    } else if (expectedOffset > 0 && pBuf.size >= PNG_MAGIC.size.toLong() &&
+                        PNG_MAGIC.indices.all { pBuf.getByte(it.toLong()) == PNG_MAGIC[it] }
+                    ) {
+                        val needed = expectedOffset.toLong() + TS_PACKET_SIZE * 2L + 1L
+                        if (peeked.request(needed) &&
+                            pBuf.getByte(expectedOffset.toLong()) == 0x47.toByte() &&
+                            pBuf.getByte(expectedOffset.toLong() + TS_PACKET_SIZE) == 0x47.toByte() &&
+                            pBuf.getByte(expectedOffset.toLong() + TS_PACKET_SIZE * 2L) == 0x47.toByte()
+                        ) {
+                            offset = expectedOffset
+                            peekedBytes = needed
+                            StreamHealthStats.fastPathHits.incrementAndGet()
+                        }
+                    }
+
+                    // Slow path: expand peek to full 64 KiB and run complete scan.
+                    if (offset < 0) {
+                        StreamHealthStats.fullScanHits.incrementAndGet()
+                        peeked.request(TS_SYNC_PEEK_BYTES)
+                        val availToCopy = minOf(pBuf.size, TS_SYNC_PEEK_BYTES)
+                        val arr = pBuf.readByteArray(availToCopy)
+                        peekedBytesArray = arr
+                        peekedBytes = arr.size.toLong()
+
+                        if (peekedBytes < TS_SYNC_PEEK_BYTES) {
+                            StreamHealthStats.peekShort.incrementAndGet()
+                            logW(TAG) { "getVideoInterceptor: PEEK_SHORT cdnHost=$cdnHost url=$requestUrl chỉ peek được $peekedBytes/$TS_SYNC_PEEK_BYTES byte" }
+                        }
+                        val hasPngMagic = arr.size >= PNG_MAGIC.size &&
+                            PNG_MAGIC.indices.all { arr[it] == PNG_MAGIC[it] }
+                        if (!hasPngMagic && peekedBytes > 0) {
+                            StreamHealthStats.badMagic.incrementAndGet()
+                            logW(TAG) { "getVideoInterceptor: PEEK_BAD_MAGIC cdnHost=$cdnHost url=$requestUrl 8 byte đầu=[${(0 until minOf(8, arr.size)).joinToString(" ") { "%02x".format(arr[it]) }}]" }
+                        }
+                        offset = findMpegTsOffset(arr)
+                        if (offset > 0) {
+                            lastGoodOffsetByHost[cdnHost] = offset
+                        }
+                    }
+                } finally {
+                    peeked.close()
                 }
 
-                val peekedBytesArray = headerBuffer.readByteArray()
-
-                if (peekedBytes < TS_SYNC_PEEK_BYTES) {
-                    StreamHealthStats.peekShort.incrementAndGet()
-                    logW(TAG) { "getVideoInterceptor: PEEK_SHORT cdnHost=$cdnHost url=$requestUrl chỉ peek được $peekedBytes/$TS_SYNC_PEEK_BYTES byte" }
-                }
-                val hasPngMagic = peekedBytesArray.size >= PNG_MAGIC.size &&
-                    PNG_MAGIC.indices.all { peekedBytesArray[it] == PNG_MAGIC[it] }
-                if (!hasPngMagic && peekedBytes > 0) {
-                    StreamHealthStats.badMagic.incrementAndGet()
-                    logW(TAG) { "getVideoInterceptor: PEEK_BAD_MAGIC cdnHost=$cdnHost url=$requestUrl 8 byte đầu=[${(0 until minOf(8, peekedBytesArray.size)).joinToString(" ") { "%02x".format(peekedBytesArray[it]) }}]" }
-                }
-
-                val offset = findMpegTsOffset(peekedBytesArray)
                 logD(TAG) {
-                    val peekedHex = (0 until minOf(16, peekedBytesArray.size)).joinToString(" ") { "%02x".format(peekedBytesArray[it]) }
-                    "getVideoInterceptor: nonprofit.asia cdnHost=$cdnHost url=$requestUrl đã peek $peekedBytes byte, 16 byte hex đầu=[$peekedHex], offset=$offset"
+                    val sampleHex = peekedBytesArray?.let { arr ->
+                        (0 until minOf(16, arr.size)).joinToString(" ") { "%02x".format(arr[it]) }
+                    } ?: "fast-path"
+                    "getVideoInterceptor: nonprofit.asia cdnHost=$cdnHost url=$requestUrl peeked=$peekedBytes hex=[$sampleHex] offset=$offset"
                 }
                 StreamHealthStats.nonprofitSegments.incrementAndGet()
                 if (offset > 0) {
@@ -1528,9 +1587,9 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
                 } else {
                     StreamHealthStats.offsetZero.incrementAndGet()
                 }
-                if (offset <= 0) {
-                    // Reuse the already-peeked buffer instead of re-peeking 64 KiB a second time.
-                    val asIso = String(peekedBytesArray, Charsets.ISO_8859_1)
+                if (offset < 0) {
+                    val arr = peekedBytesArray ?: ByteArray(0)
+                    val asIso = String(arr, Charsets.ISO_8859_1)
                     val looksLikeCloudflareBlock = CLOUDFLARE_BLOCK_MARKERS.any {
                         asIso.contains(it, ignoreCase = true)
                     }
@@ -1538,52 +1597,25 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
                         StreamHealthStats.cloudflareBlockSuspected.incrementAndGet()
                         Log.e(TAG, "getVideoInterceptor: nonprofit.asia url=$requestUrl NGHI VẤN đây là TRANG CHẶN CLOUDFLARE giả dạng Content-Type image/png (tìm thấy chuỗi 'cloudflare'/'blocked'/'<html' trong $peekedBytes byte đầu) -> KHÔNG PHẢI segment video thật, cần xử lý challenge Cloudflare thay vì tìm sync-byte")
                     } else {
-                        logW(TAG) { "getVideoInterceptor: nonprofit.asia url=$requestUrl KHÔNG tìm thấy byte đồng bộ MPEG-TS (0x47) trong $peekedBytes byte đầu, cũng KHÔNG có dấu hiệu trang chặn Cloudflare -> thử fallback qua CloudflareKiller (WebView, fingerprint giống trình duyệt thật) để loại trừ khả năng TLS/HTTP fingerprinting" }
+                        logW(TAG) { "getVideoInterceptor: nonprofit.asia url=$requestUrl KHÔNG tìm thấy byte đồng bộ MPEG-TS (0x47) trong $peekedBytes byte đầu, cũng KHÔNG có dấu hiệu trang chặn Cloudflare -> thử fallback OkHttp thuần" }
                     }
 
-                    // SỬA LỖI (fallback fingerprinting): đã xác nhận qua thực nghiệm rằng
-                    // với các segment "ảnh giả" này, header HTTP đã khớp hoàn toàn với
-                    // trình duyệt thật mà vẫn nhận sai nội dung -> nghi vấn CDN phân biệt
-                    // ở tầng TLS/HTTP2 fingerprint (điều header thường không giả mạo
-                    // được). Thử lại CHÍNH request này qua CloudflareKiller (interceptor
-                    // đã có sẵn trong class, chạy qua WebView thật -> mang đúng fingerprint
-                    // trình duyệt) — chỉ khi fallback này cũng không tìm được sync-byte
-                    // mới thực sự bó tay và giữ nguyên response gốc như trước.
-                    //
-                    // SỬA LỖI (build fail: "suspend fun get(...) can only be called from a
-                    // coroutine"): getVideoInterceptor() trả về okhttp3.Interceptor chuẩn,
-                    // intercept() chạy trên thread pool của OkHttp — KHÔNG có coroutine
-                    // scope nên không thể gọi trực tiếp app.get() (suspend). Bọc bằng
-                    // runBlocking{} có thể compile được nhưng RỦI RO CAO trong Android:
-                    // block chính thread OkHttp đang xử lý response cho ExoPlayer, có thể
-                    // gây deadlock/treo app khi nhiều request chạy đồng thời. Sửa đúng
-                    // cách: dùng OkHttpClient thuần (execute() blocking tự nhiên, không
-                    // cần coroutine) — giống chính xác cách HydraxInterceptor.intercept()
-                    // ở trên đã làm cho segment Hydrax, thay vì gọi qua app.get().
                     if (!looksLikeCloudflareBlock) {
                         StreamHealthStats.fallbackTriggered.incrementAndGet()
                         val fallbackResult = runCatching {
-                            // HIỆU NĂNG: dùng client dùng chung cấp companion
-                            // (fallbackOkHttpClient) thay vì "OkHttpClient()" mới mỗi lần
-                            // fallback kích hoạt. Mỗi OkHttpClient là 1 connection pool +
-                            // dispatcher/thread pool RIÊNG — với CDN hay bị nghi ngờ
-                            // fingerprinting (tức fallback có thể kích hoạt lặp lại nhiều
-                            // lần trong 1 phiên phát, mỗi segment "khả nghi" một lần), tạo
-                            // client mới liên tục vừa tốn tài nguyên hệ thống (không tái sử
-                            // dụng được kết nối TCP/TLS đã thiết lập với cùng CDN) vừa có
-                            // thể làm rò rỉ thread nếu OkHttpClient cũ không được đóng đúng
-                            // cách (OkHttpClient không implement Closeable một cách bắt buộc
-                            // phải gọi).
                             val fallbackClient = fallbackOkHttpClient
-                            val fallbackReq = Request.Builder()
+                            val fallbackReqBuilder = Request.Builder()
                                 .url(requestUrl)
                                 .header("Referer", request.header("Referer") ?: "")
+                                .header("Accept-Encoding", "identity")
                                 .header("Sec-Fetch-Dest", "video")
                                 .header("Sec-Fetch-Mode", "no-cors")
                                 .header("Sec-Fetch-Site", "cross-site")
-                                .build()
-                            fallbackClient.newCall(fallbackReq).execute().use { resp ->
-                                if (resp.isSuccessful) resp.body?.bytes() else null
+                            // Preserve Cookie and User-Agent so CDN hotlink/session checks pass on fallback.
+                            request.header("Cookie")?.let { fallbackReqBuilder.header("Cookie", it) }
+                            request.header("User-Agent")?.let { fallbackReqBuilder.header("User-Agent", it) }
+                            fallbackClient.newCall(fallbackReqBuilder.build()).execute().use { resp ->
+                                if (resp.isSuccessful) resp.body.bytes() else null
                             }
                         }
                         val fallbackBytes = fallbackResult.getOrNull()
@@ -1594,6 +1626,7 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
                                 "getVideoInterceptor: nonprofit.asia url=$requestUrl fallback trả về ${fallbackBytes.size} byte, hex=[$fallbackHex], offset=$fallbackOffset"
                             }
                             if (fallbackOffset > 0) {
+                                lastGoodOffsetByHost[cdnHost] = fallbackOffset
                                 StreamHealthStats.fallbackSucceeded.incrementAndGet()
                                 logD(TAG) { "getVideoInterceptor: nonprofit.asia url=$requestUrl fallback THÀNH CÔNG, tìm thấy segment TS thật" }
                                 val trimmed = fallbackBytes.copyOfRange(fallbackOffset, fallbackBytes.size)
@@ -1606,36 +1639,31 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
                                     .build()
                             } else {
                                 StreamHealthStats.fallbackFailed.incrementAndGet()
-                                logW(TAG) { "getVideoInterceptor: nonprofit.asia url=$requestUrl fallback CŨNG không tìm được sync-byte -> đây thực sự là nội dung server trả về (không phải do fingerprinting), giữ nguyên response gốc" }
+                                logW(TAG) { "getVideoInterceptor: nonprofit.asia url=$requestUrl fallback CŨNG không tìm được sync-byte -> giữ nguyên response gốc" }
                             }
                         } else {
                             StreamHealthStats.fallbackFailed.incrementAndGet()
                             logW(TAG) { "getVideoInterceptor: nonprofit.asia url=$requestUrl fallback thất bại hoặc rỗng (${fallbackResult.exceptionOrNull()?.message}), giữ nguyên response gốc" }
                         }
                     }
-                } else {
+                } else if (offset > 0) {
                     source.skip(offset.toLong())
 
-                    // XÁC MINH SAU KHI CẮT OFFSET (điểm còn thiếu trước đây — code chỉ tìm
-                    // offset trong CỬA SỔ ĐÃ PEEK rồi tin tưởng phần còn lại của TOÀN BỘ
-                    // segment là TS thật, không kiểm tra lại byte đầu tiên NGAY SAU skip có
-                    // đúng 0x47 hay không). Dùng peek() 1 byte không tiêu thụ (an toàn, không
-                    // ảnh hưởng dữ liệu source thật sẽ trả cho player) để xác nhận điểm cắt
-                    // đúng. Đây KHÔNG đảm bảo TOÀN BỘ phần còn lại của segment hợp lệ (188
-                    // byte tiếp theo có thể vẫn lỗi giữa chừng nếu server trả dữ liệu hỏng ở
-                    // đâu đó xa hơn cửa sổ peek 64KB) — chỉ xác nhận điểm ghép nối tại offset
-                    // là đúng, nhưng đây là nơi dễ sai nhất (do offset tính sai/off-by-one)
-                    // nên verify được điểm này giảm phần lớn rủi ro.
-                    val verifyByte = runCatching {
+                    // Zero-allocation 1-byte sync verification immediately after skip.
+                    val verifyByte: Byte? = runCatching {
                         val verifyPeek = source.peek()
-                        val verifyBuffer = Buffer()
-                        if (verifyPeek.read(verifyBuffer, 1L) == 1L) verifyBuffer.readByteArray()[0] else null
+                        try {
+                            if (verifyPeek.request(1L)) verifyPeek.buffer.getByte(0L) else null
+                        } finally {
+                            verifyPeek.close()
+                        }
                     }.getOrNull()
                     if (verifyByte != null && verifyByte != 0x47.toByte()) {
                         StreamHealthStats.offsetVerifyFailed.incrementAndGet()
-                        Log.e(TAG, "getVideoInterceptor: OFFSET_VERIFY_FAILED cdnHost=$cdnHost url=$requestUrl sau khi skip($offset) byte đầu tiên = 0x${"%02x".format(verifyByte.toInt() and 0xFF)} (mong đợi 0x47) -> điểm cắt SAI, segment gửi cho player có thể bị lỗi/hỏng khung hình dù offset tìm được ban đầu > 0")
+                        lastGoodOffsetByHost.remove(cdnHost)
+                        Log.e(TAG, "getVideoInterceptor: OFFSET_VERIFY_FAILED cdnHost=$cdnHost url=$requestUrl sau khi skip($offset) byte đầu tiên = 0x${"%02x".format(verifyByte.toInt() and 0xFF)} (mong đợi 0x47)")
                     } else if (verifyByte == null) {
-                        logW(TAG) { "getVideoInterceptor: OFFSET_VERIFY_EOF cdnHost=$cdnHost url=$requestUrl sau khi skip($offset) không còn byte nào để verify (source đã hết) -> offset có thể lớn hơn kích thước segment thật" }
+                        logW(TAG) { "getVideoInterceptor: OFFSET_VERIFY_EOF cdnHost=$cdnHost url=$requestUrl sau khi skip($offset) không còn byte nào để verify" }
                     } else {
                         StreamHealthStats.offsetVerifyOk.incrementAndGet()
                     }
@@ -1701,9 +1729,12 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
         // chú đầy đủ tại điểm dùng. Có timeout tường minh để tránh 1 fallback request
         // treo vô hạn chiếm giữ thread OkHttp đang xử lý response cho ExoPlayer.
         private val fallbackOkHttpClient = OkHttpClient.Builder()
-            .connectionPool(okhttp3.ConnectionPool(6, 5, java.util.concurrent.TimeUnit.MINUTES))
-            .connectTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
-            .readTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+            .connectionPool(okhttp3.ConnectionPool(8, 5, java.util.concurrent.TimeUnit.MINUTES))
+            .dispatcher(okhttp3.Dispatcher().apply { maxRequests = 24; maxRequestsPerHost = 10 })
+            .protocols(listOf(okhttp3.Protocol.HTTP_2, okhttp3.Protocol.HTTP_1_1))
+            .retryOnConnectionFailure(true)
+            .connectTimeout(6, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(12, java.util.concurrent.TimeUnit.SECONDS)
             .writeTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
             .build()
 
@@ -1736,6 +1767,8 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
         internal val sharedCheckinDone = AtomicBoolean(false)
         internal val apiCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, String>>()
         internal val feCookieCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, String>>()
+        // Learned PNG-wrapper offset per CDN host so segments take the O(1) zero-copy fast path.
+        internal val lastGoodOffsetByHost = java.util.concurrent.ConcurrentHashMap<String, Int>()
 
         /** Gọi khi người dùng đổi hoặc xoá thông tin đăng nhập từ màn hình cài đặt. */
         fun invalidateCachedSession() {
@@ -1756,6 +1789,9 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
             val nonprofitSegments = java.util.concurrent.atomic.AtomicLong(0)
             val offsetFoundFirstPeek = java.util.concurrent.atomic.AtomicLong(0)
             val offsetZero = java.util.concurrent.atomic.AtomicLong(0)
+            val fastPathHits = java.util.concurrent.atomic.AtomicLong(0)
+            val fullScanHits = java.util.concurrent.atomic.AtomicLong(0)
+            val transientRetries = java.util.concurrent.atomic.AtomicLong(0)
             // Ghi lại MỌI giá trị offset khác 22610 từng thấy (bounded — xem MAX_DISTINCT_OFFSETS)
             // để phát hiện sớm nếu CDN đổi kích thước "vỏ bọc" PNG giả theo thời gian, đúng
             // như phần đã xảy ra 1 lần trước đây (188*32 -> 22610, xem ghi chú TS_SYNC_PEEK_BYTES).
@@ -1808,6 +1844,7 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
                         "StreamHealthStats: tổng hợp sau $n segment nonprofit.asia " +
                             "(tổng ${segmentsSeen.get()} request qua interceptor) -> " +
                             "offsetFoundFirstPeek=${offsetFoundFirstPeek.get()}, offsetZero=${offsetZero.get()}, " +
+                            "fastPathHits=${fastPathHits.get()}, fullScanHits=${fullScanHits.get()}, transientRetries=${transientRetries.get()}, " +
                             "distinctOffsetsLạKhácThường=${distinctOffsets.entries.joinToString { (k, v) -> "$k×${v.get()}" }}, " +
                             "peekShort=${peekShort.get()}, badMagic=${badMagic.get()}, " +
                             "offsetVerify=${offsetVerifyOk.get()} OK / ${offsetVerifyFailed.get()} SAI, " +

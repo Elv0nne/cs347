@@ -1,7 +1,9 @@
 package recloudstream
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -94,5 +96,31 @@ class Anime47ProviderTest {
         assertNull(firstIntOrNull(""))
         assertNull(firstIntOrNull("Full"))
         assertNull(firstIntOrNull(null))
+    }
+
+    @Test
+    fun `hasValidTsSyncAt validates O(1) sync bytes accurately with bounds checks`() {
+        val data = buildValidTsAt(offset = 22610, totalSize = 22610 + 188 * 3)
+        assertTrue(hasValidTsSyncAt(data, data.size, 22610))
+        assertFalse(hasValidTsSyncAt(data, data.size, 22609))
+        assertFalse(hasValidTsSyncAt(data, data.size, -1))
+        assertFalse(hasValidTsSyncAt(data, data.size - 1, 22610))
+        assertFalse(hasValidTsSyncAt(data, 100, 0))
+    }
+
+    @Test
+    fun `isTransientHttpCode identifies retryable CDN edge errors only`() {
+        assertTrue(isTransientHttpCode(429))
+        assertTrue(isTransientHttpCode(502))
+        assertTrue(isTransientHttpCode(503))
+        assertTrue(isTransientHttpCode(504))
+
+        assertFalse(isTransientHttpCode(200))
+        assertFalse(isTransientHttpCode(206))
+        assertFalse(isTransientHttpCode(400))
+        assertFalse(isTransientHttpCode(403))
+        assertFalse(isTransientHttpCode(404))
+        assertFalse(isTransientHttpCode(416))
+        assertFalse(isTransientHttpCode(500))
     }
 }
