@@ -4,7 +4,7 @@
 // build lại project. Hãy đối chiếu với repo mẫu (ví dụ CloudstreamExtensions) và điều
 // chỉnh version/dependency nếu cần.
 
-version = 17 // 32-bit armeabi-v7a TV 12 RAM/GC optimization: heap-tiered cache/prefetch, lazy 2 MiB buffers, episode cache eviction, zero-alloc JSON/FE fast paths, TV settings focus
+version = 18 // Fix FE fallback socket leak & short-body Content-Length, zero-copy cache-hit handoff, strict Base64/episode-id validation
 
 cloudstream {
     // Mô tả hiển thị trong app CloudStream

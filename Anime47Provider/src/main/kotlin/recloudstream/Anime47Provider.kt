@@ -171,6 +171,9 @@ internal fun parseFirstEpisodeId(data: String): Int? {
     if (trimmed[i] == '-') i++
     while (i < end && trimmed[i] in '0'..'9') i++
     if (i == start || (i == start + 1 && trimmed[start] == '-')) return null
+    if (i < end && trimmed[i] != ',' && trimmed[i] != ' ' && trimmed[i] != '\t' && trimmed[i] != '\n' && trimmed[i] != '\r') {
+        return null
+    }
     return trimmed.substring(start, i).toIntOrNull()
 }
 
@@ -1656,6 +1659,8 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
                                 logD(TAG) { "getVideoInterceptor: nonprofit.asia url=$requestUrl fallback THÀNH CÔNG, tìm thấy segment TS thật" }
                                 val trimmed = fallbackBytes.copyOfRange(fallbackOffset, fallbackBytes.size)
                                 val fallbackBody = trimmed.toResponseBody(body.contentType())
+                                // Close the original response body before replacing it so its OkHttp socket is not leaked.
+                                body.close()
                                 StreamHealthStats.totalProcessingMs.addAndGet(System.currentTimeMillis() - interceptorStartMs)
                                 StreamHealthStats.maybeLogSummary(TAG)
                                 return@Interceptor response.newBuilder()
@@ -1694,7 +1699,13 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
                 }
 
                 val originalLength = body.contentLength()
-                val fixedLength = if (offset > 0 && originalLength >= 0) originalLength - offset else originalLength
+                val fixedLength = if (offset > 0 && originalLength > offset) {
+                    originalLength - offset
+                } else if (offset > 0 && originalLength >= 0) {
+                    -1L
+                } else {
+                    originalLength
+                }
 
                 val fixedBody = object : ResponseBody() {
                     override fun contentType() = body.contentType()

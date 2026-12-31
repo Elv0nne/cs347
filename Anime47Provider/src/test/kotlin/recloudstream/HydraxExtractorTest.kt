@@ -407,6 +407,14 @@ class HydraxExtractorTest {
             threw = true
         }
         assertTrue("Expected IllegalArgumentException for invalid Base64 char", threw)
+
+        var threwLen = false
+        try {
+            Base64Codec.decode("A")
+        } catch (_: IllegalArgumentException) {
+            threwLen = true
+        }
+        assertTrue("Expected IllegalArgumentException for invalid Base64 length (mod 4 == 1)", threwLen)
     }
 
     @Test
@@ -462,5 +470,16 @@ class HydraxExtractorTest {
         assertEquals(48L * 1024 * 1024, high8gb.cacheMaxBytes)
         assertEquals(6, high8gb.prefetchMax)
         assertEquals(3, high8gb.prefetchThreads)
+    }
+
+    @Test
+    fun `ProgressiveSegment publishCompleted adopts cached array with zero copy`() {
+        val cached = ByteArray(1024) { (it and 0xFF).toByte() }
+        val seg = ProgressiveSegment(1024, isPrefetch = false)
+        assertFalse(seg.isBufferAllocated)
+        assertTrue(seg.publishCompleted(cached))
+        assertTrue(seg.isComplete)
+        assertEquals(1024, seg.availableBytes)
+        assertTrue("publishCompleted must reuse cached ByteArray directly without 2 MiB copy", seg.data === cached)
     }
 }

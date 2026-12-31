@@ -142,5 +142,6 @@ class Anime47ProviderTest {
         assertNull(parseFirstEpisodeId("[]"))
         assertNull(parseFirstEpisodeId(""))
         assertNull(parseFirstEpisodeId("[abc]"))
+        assertNull(parseFirstEpisodeId("[123abc]"))
     }
 }

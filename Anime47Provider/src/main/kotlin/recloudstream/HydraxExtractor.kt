@@ -158,6 +158,9 @@ internal object Base64Codec {
             }
         }
         if (validCount == 0) return ByteArray(0)
+        if (validCount % 4 == 1) {
+            throw IllegalArgumentException("Invalid Base64 length: $validCount")
+        }
         val outLen = (validCount * 3) / 4
         val out = ByteArray(outLen)
         var acc = 0
@@ -358,6 +361,24 @@ internal class ProgressiveSegment private constructor(
             System.arraycopy(src, srcOffset + skipInSrc, dst, copyStartStream, copyLen)
             publishedLen = clampedEnd
             lock.notifyAll()
+        }
+    }
+
+    /** Zero-copy handoff when a completed immutable buffer is already present in LRU cache. */
+    fun publishCompleted(existingBytes: ByteArray): Boolean {
+        if (existingBytes.size != expectedLen) {
+            publish(existingBytes, 0, existingBytes.size, 0)
+            return markComplete()
+        }
+        synchronized(lock) {
+            if (failed) return false
+            if (complete) return true
+            _data = existingBytes
+            publishedLen = expectedLen
+            complete = true
+            activeCall = null
+            lock.notifyAll()
+            return true
         }
     }
 
@@ -1490,8 +1511,7 @@ object HydraxInterceptor : Interceptor {
                 // Re-check cache after winning putIfAbsent (closes handoff race window).
                 val cached = segmentCache.get(key)
                 if (cached != null) {
-                    newSeg.publish(cached, 0, cached.size, 0)
-                    newSeg.markComplete()
+                    newSeg.publishCompleted(cached)
                 } else if (isPrefetch && !newSeg.isUrgent && isStalePrefetch(vKey, index)) {
                     // User already seeked away or switched videos; skip network call entirely.
                     newSeg.markFailed()
