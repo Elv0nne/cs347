@@ -4,7 +4,7 @@
 // build lại project. Hãy đối chiếu với repo mẫu (ví dụ CloudstreamExtensions) và điều
 // chỉnh version/dependency nếu cần.
 
-version = 16 // HY (multi-domain failover, adaptive prefetch, cancel on seek, zero-copy direct read) + FE (O(1) PeekSource fast-path, transient retry, fallback Cookie/UA)
+version = 17 // 32-bit armeabi-v7a TV 12 RAM/GC optimization: heap-tiered cache/prefetch, lazy 2 MiB buffers, episode cache eviction, zero-alloc JSON/FE fast paths, TV settings focus
 
 cloudstream {
     // Mô tả hiển thị trong app CloudStream

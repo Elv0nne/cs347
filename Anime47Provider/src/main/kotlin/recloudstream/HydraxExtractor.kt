@@ -15,7 +15,6 @@ package recloudstream
 
 import android.util.Log
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties
-import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import com.lagradost.cloudstream3.app
 import com.lagradost.cloudstream3.network.CloudflareKiller
 import com.lagradost.cloudstream3.utils.ExtractorLink
@@ -107,36 +106,78 @@ internal object Base64Codec {
         return String(out, 0, o)
     }
 
+    private val ENCODE_BYTES =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".toByteArray(Charsets.US_ASCII)
+
+    fun encodeToAsciiBytes(input: ByteArray, pad: Boolean = true): ByteArray {
+        val len = input.size
+        if (len == 0) return ByteArray(0)
+        val outLen = if (pad) ((len + 2) / 3) * 4 else (len * 4 + 2) / 3
+        val out = ByteArray(outLen)
+        var i = 0
+        var o = 0
+        while (i < len) {
+            val b0 = input[i++].toInt() and 0xFF
+            val hasB1 = i < len
+            val b1 = if (hasB1) input[i++].toInt() and 0xFF else 0
+            val hasB2 = i < len
+            val b2 = if (hasB2) input[i++].toInt() and 0xFF else 0
+
+            val triple = (b0 shl 16) or (b1 shl 8) or b2
+            out[o++] = ENCODE_BYTES[(triple ushr 18) and 0x3F]
+            out[o++] = ENCODE_BYTES[(triple ushr 12) and 0x3F]
+            if (hasB1) {
+                out[o++] = ENCODE_BYTES[(triple ushr 6) and 0x3F]
+            } else if (pad) {
+                out[o++] = '='.code.toByte()
+            }
+            if (hasB2) {
+                out[o++] = ENCODE_BYTES[triple and 0x3F]
+            } else if (pad) {
+                out[o++] = '='.code.toByte()
+            }
+        }
+        return out
+    }
+
     fun decode(input: String): ByteArray {
-        val clean = StringBuilder(input.length)
-        for (ch in input) {
-            if (ch == '=') break
-            if (ch.code < 128 && DECODE_TABLE[ch.code] >= 0) {
-                clean.append(ch)
+        // Two-pass zero-StringBuilder decode: count valid Base64 chars, then decode directly.
+        var validCount = 0
+        var endIndex = input.length
+        for (idx in 0 until input.length) {
+            val ch = input[idx]
+            if (ch == '=') {
+                endIndex = idx
+                break
+            }
+            val code = ch.code
+            if (code < 128 && DECODE_TABLE[code] >= 0) {
+                validCount++
             } else if (!ch.isWhitespace()) {
                 throw IllegalArgumentException("Invalid Base64 character: '$ch'")
             }
         }
-        val len = clean.length
-        if (len == 0) return ByteArray(0)
-        val outLen = (len * 3) / 4
+        if (validCount == 0) return ByteArray(0)
+        val outLen = (validCount * 3) / 4
         val out = ByteArray(outLen)
-        var i = 0
+        var acc = 0
+        var bits = 0
         var o = 0
-        while (i + 1 < len) {
-            val c0 = DECODE_TABLE[clean[i++].code]
-            val c1 = DECODE_TABLE[clean[i++].code]
-            out[o++] = ((c0 shl 2) or (c1 ushr 4)).toByte()
-            if (i < len) {
-                val c2 = DECODE_TABLE[clean[i++].code]
-                if (o < outLen) out[o++] = (((c1 and 0x0F) shl 4) or (c2 ushr 2)).toByte()
-                if (i < len) {
-                    val c3 = DECODE_TABLE[clean[i++].code]
-                    if (o < outLen) out[o++] = (((c2 and 0x03) shl 6) or c3).toByte()
+        for (idx in 0 until endIndex) {
+            val code = input[idx].code
+            if (code >= 128) continue
+            val v = DECODE_TABLE[code]
+            if (v < 0) continue
+            acc = (acc shl 6) or v
+            bits += 6
+            if (bits >= 8) {
+                bits -= 8
+                if (o < outLen) {
+                    out[o++] = ((acc ushr bits) and 0xFF).toByte()
                 }
             }
         }
-        return if (o == out.size) out else out.copyOf(o)
+        return out
     }
 }
 
@@ -223,8 +264,8 @@ internal object HydraxCrypto {
     }
 
     fun doubleBase64Bytes(input: ByteArray): String {
-        val first = Base64Codec.encode(input, pad = false)
-        return Base64Codec.encode(first.toByteArray(Charsets.US_ASCII), pad = false)
+        val firstBytes = Base64Codec.encodeToAsciiBytes(input, pad = false)
+        return Base64Codec.encode(firstBytes, pad = false)
     }
 
     /** Fast segment token generator reusing cached AES Key/IV and ThreadLocal Cipher. */
@@ -246,15 +287,22 @@ internal object HydraxCrypto {
  * - Multiple concurrent readers (e.g. moov detector + ExoPlayer Range requests) share one download.
  */
 internal class ProgressiveSegment private constructor(
-    internal val data: ByteArray,
+    initialData: ByteArray?,
+    val expectedLen: Int,
     initialPublished: Int,
     initialComplete: Boolean,
     @Volatile internal var isPrefetch: Boolean = false
 ) {
-    val expectedLen: Int = data.size
-
     @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
     private val lock = Object()
+
+    // Lazy 2 MiB backing array: cancelled queued prefetches and failed HTTP attempts never allocate LOS memory.
+    @Volatile private var _data: ByteArray? = initialData
+    internal val isBufferAllocated: Boolean get() = _data != null
+    internal val data: ByteArray
+        get() = _data ?: synchronized(lock) {
+            _data ?: ByteArray(expectedLen).also { _data = it }
+        }
 
     @Volatile private var publishedLen: Int = initialPublished
     @Volatile private var complete: Boolean = initialComplete
@@ -263,11 +311,11 @@ internal class ProgressiveSegment private constructor(
     @Volatile internal var activeCall: Call? = null
 
     constructor(expectedLen: Int, isPrefetch: Boolean = false) :
-        this(ByteArray(expectedLen), 0, false, isPrefetch)
+        this(null, expectedLen, 0, false, isPrefetch)
 
     companion object {
         fun completed(bytes: ByteArray): ProgressiveSegment =
-            ProgressiveSegment(bytes, bytes.size, true, isPrefetch = false)
+            ProgressiveSegment(bytes, bytes.size, bytes.size, true, isPrefetch = false)
     }
 
     val isComplete: Boolean get() = complete
@@ -303,10 +351,11 @@ internal class ProgressiveSegment private constructor(
             if (complete || failed) return
             val cur = publishedLen
             if (clampedEnd <= cur) return
+            val dst = _data ?: ByteArray(expectedLen).also { _data = it }
             val copyStartStream = maxOf(streamOffset, cur)
             val skipInSrc = copyStartStream - streamOffset
             val copyLen = clampedEnd - copyStartStream
-            System.arraycopy(src, srcOffset + skipInSrc, data, copyStartStream, copyLen)
+            System.arraycopy(src, srcOffset + skipInSrc, dst, copyStartStream, copyLen)
             publishedLen = clampedEnd
             lock.notifyAll()
         }
@@ -365,6 +414,20 @@ internal class ByteLruCache(private val maxBytes: Long) {
     @Synchronized fun get(key: String): ByteArray? = map[key]
     @Synchronized fun contains(key: String): Boolean = map.containsKey(key)
     @Synchronized fun currentBytes(): Long = bytes
+    @Synchronized fun evictNotMatchingPrefix(prefix: String): Int {
+        var removed = 0
+        val iter = map.entries.iterator()
+        while (iter.hasNext()) {
+            val e = iter.next()
+            if (!e.key.startsWith(prefix)) {
+                bytes -= e.value.size
+                iter.remove()
+                removed++
+            }
+        }
+        return removed
+    }
+
     @Synchronized fun put(key: String, value: ByteArray) {
         map.put(key, value)?.let { bytes -= it.size }
         bytes += value.size
@@ -479,7 +542,90 @@ internal object HydraxPure {
     )
 
     private val RANGE_REGEX = Regex("""bytes=(\d*)-(\d*)""")
-    private val CONTAINER_TYPES = setOf("trak", "mdia", "minf", "stbl", "dinf", "edts", "udta", "mvex")
+
+    private const val FOURCC_STCO = 0x7374636F // "stco"
+    private const val FOURCC_CO64 = 0x636F3634 // "co64"
+
+    private fun isContainerFourCC(fourCC: Int): Boolean = when (fourCC) {
+        0x7472616B, // trak
+        0x6D646961, // mdia
+        0x6D696E66, // minf
+        0x7374626C, // stbl
+        0x64696E66, // dinf
+        0x65647473, // edts
+        0x75647461, // udta
+        0x6D766578  // mvex
+        -> true
+        else -> false
+    }
+
+    internal data class MemoryProfile(
+        val cacheMaxBytes: Long,
+        val prefetchMin: Int,
+        val prefetchDefault: Int,
+        val prefetchMax: Int,
+        val prefetchThreads: Int,
+        val urgentMaxThreads: Int,
+        val okHttpMaxIdleConns: Int,
+        val okHttpMaxRequests: Int,
+        val okHttpMaxRequestsPerHost: Int
+    )
+
+    /**
+     * Scales segment LRU cache, prefetch depth, and thread pools to device heap & CPU cores.
+     * Prevents 32-bit armeabi-v7a Android TV 12 boxes (1-2 GB RAM, 192-256 MB largeHeap) from
+     * piling up >100 MiB of 2 MiB LOS ByteArrays alongside ExoPlayer + Coil.
+     */
+    internal fun computeMemoryProfile(heapMb: Long, cpuCores: Int): MemoryProfile {
+        val safeCores = maxOf(1, cpuCores)
+        val scaledPrefetchThreads = minOf(3, maxOf(2, safeCores / 2))
+        return when {
+            heapMb <= 192L -> MemoryProfile(
+                cacheMaxBytes = 12L * 1024 * 1024,
+                prefetchMin = 1,
+                prefetchDefault = 2,
+                prefetchMax = 3,
+                prefetchThreads = 2,
+                urgentMaxThreads = 4,
+                okHttpMaxIdleConns = 8,
+                okHttpMaxRequests = 16,
+                okHttpMaxRequestsPerHost = 6
+            )
+            heapMb <= 288L -> MemoryProfile(
+                cacheMaxBytes = 20L * 1024 * 1024,
+                prefetchMin = 2,
+                prefetchDefault = 2,
+                prefetchMax = 4,
+                prefetchThreads = 2,
+                urgentMaxThreads = 4,
+                okHttpMaxIdleConns = 10,
+                okHttpMaxRequests = 20,
+                okHttpMaxRequestsPerHost = 8
+            )
+            heapMb <= 512L -> MemoryProfile(
+                cacheMaxBytes = 32L * 1024 * 1024,
+                prefetchMin = 2,
+                prefetchDefault = 3,
+                prefetchMax = 5,
+                prefetchThreads = scaledPrefetchThreads,
+                urgentMaxThreads = 6,
+                okHttpMaxIdleConns = 12,
+                okHttpMaxRequests = 24,
+                okHttpMaxRequestsPerHost = 10
+            )
+            else -> MemoryProfile(
+                cacheMaxBytes = 48L * 1024 * 1024,
+                prefetchMin = 2,
+                prefetchDefault = 4,
+                prefetchMax = 6,
+                prefetchThreads = scaledPrefetchThreads,
+                urgentMaxThreads = 6,
+                okHttpMaxIdleConns = 16,
+                okHttpMaxRequests = 32,
+                okHttpMaxRequestsPerHost = 12
+            )
+        }
+    }
 
     fun isHydraxHost(url: String): Boolean {
         val host = runCatching { URI(url).host }.getOrNull() ?: return false
@@ -717,10 +863,10 @@ internal object HydraxPure {
                 val nextEnd = scanOffset.toLong() + boxSize
                 if (boxSize < 8L || nextEnd > end.toLong()) return
                 if (!isPrintableBoxType(seg0, scanOffset + 4)) return
-                val boxType = String(seg0, scanOffset + 4, 4, Charsets.US_ASCII)
+                val fourCC = readUInt32BE(seg0, scanOffset + 4).toInt()
 
                 when {
-                    boxType == "stco" -> {
+                    fourCC == FOURCC_STCO -> {
                         if (scanOffset + 16 <= safeEnd) {
                             val entryCount = readUInt32BE(seg0, scanOffset + 12)
                             if (entryCount > 0L && scanOffset + 20 <= safeEnd) {
@@ -731,7 +877,7 @@ internal object HydraxPure {
                             }
                         }
                     }
-                    boxType == "co64" -> {
+                    fourCC == FOURCC_CO64 -> {
                         if (scanOffset + 16 <= safeEnd) {
                             val entryCount = readUInt32BE(seg0, scanOffset + 12)
                             if (entryCount > 0L && scanOffset + 24 <= safeEnd) {
@@ -742,7 +888,7 @@ internal object HydraxPure {
                             }
                         }
                     }
-                    boxType in CONTAINER_TYPES -> {
+                    isContainerFourCC(fourCC) -> {
                         scan(scanOffset + 8, nextEnd.toInt())
                     }
                 }
@@ -780,10 +926,11 @@ object HydraxExtractor {
         "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
 
     private val DATAS_REGEX = Regex("""const\s+datas\s*=\s*"([^"]*)"""")
-    private val mapper = jacksonObjectMapper()
+    // Share the single ObjectMapper + KotlinModule reflection cache with Anime47Provider.
+    private val mapper get() = sharedJsonMapper
 
     // CloudflareKiller resolves TLS/anti-bot challenges via WebView when CDN triggers CF.
-    private val cloudflareKiller = CloudflareKiller()
+    private val cloudflareKiller by lazy { CloudflareKiller() }
 
     fun isHydraxUrl(url: String): Boolean {
         val result = HydraxPure.isHydraxHost(url)
@@ -1058,25 +1205,29 @@ object HydraxInterceptor : Interceptor {
     private const val STREAM_READ_BUF_BYTES = 32 * 1024
     private const val SEGMENT_WAIT_TIMEOUT_MS = 45_000L
 
-    // Auto-scale LRU segment cache to device JVM heap: 32 MiB low / 48 MiB mid / 64 MiB high.
-    private val segmentCacheMaxBytes: Long = run {
-        val heapMb = Runtime.getRuntime().maxMemory() / (1024L * 1024L)
-        when {
-            heapMb <= 192L -> 32L * 1024 * 1024
-            heapMb <= 384L -> 48L * 1024 * 1024
-            else -> 64L * 1024 * 1024
-        }
-    }
+    private val MEDIA_TYPE_MP4 = "video/mp4".toMediaTypeOrNull()
 
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(6, TimeUnit.SECONDS)
-        .readTimeout(12, TimeUnit.SECONDS)
-        .writeTimeout(10, TimeUnit.SECONDS)
-        .connectionPool(ConnectionPool(16, 5, TimeUnit.MINUTES))
-        .dispatcher(Dispatcher().apply { maxRequests = 32; maxRequestsPerHost = 12 })
-        .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
-        .retryOnConnectionFailure(true)
-        .build()
+    // Auto-scale LRU cache, prefetch window, and pools to device JVM heap & CPU count (32-bit TV safe).
+    private val memoryProfile: HydraxPure.MemoryProfile = HydraxPure.computeMemoryProfile(
+        heapMb = Runtime.getRuntime().maxMemory() / (1024L * 1024L),
+        cpuCores = Runtime.getRuntime().availableProcessors()
+    )
+    private val segmentCacheMaxBytes: Long = memoryProfile.cacheMaxBytes
+
+    private val client: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(12, TimeUnit.SECONDS)
+            .writeTimeout(10, TimeUnit.SECONDS)
+            .connectionPool(ConnectionPool(memoryProfile.okHttpMaxIdleConns, 5, TimeUnit.MINUTES))
+            .dispatcher(Dispatcher().apply {
+                maxRequests = memoryProfile.okHttpMaxRequests
+                maxRequestsPerHost = memoryProfile.okHttpMaxRequestsPerHost
+            })
+            .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
+            .retryOnConnectionFailure(true)
+            .build()
+    }
 
     // Multi-domain failover pool & adaptive throughput controller.
     private val domainPoolCache = object : LinkedHashMap<String, List<String>>(32, 0.75f, true) {
@@ -1084,7 +1235,11 @@ object HydraxInterceptor : Interceptor {
             size > MAX_DOMAIN_POOL_CACHE
     }
     private val hostHealth = HostHealthTracker()
-    private val adaptivePrefetch = AdaptivePrefetchController(minAhead = 2, defaultAhead = 4, maxAhead = 6)
+    private val adaptivePrefetch = AdaptivePrefetchController(
+        minAhead = memoryProfile.prefetchMin,
+        defaultAhead = memoryProfile.prefetchDefault,
+        maxAhead = memoryProfile.prefetchMax
+    )
 
     fun registerDomainPool(primaryBaseUrl: String, md5Id: Int, resId: Int, size: Long, allBaseUrls: List<String>) {
         if (allBaseUrls.size <= 1) return
@@ -1188,18 +1343,22 @@ object HydraxInterceptor : Interceptor {
         }
     }
 
-    private val urgentExecutor = ThreadPoolExecutor(
-        2, 6, 30, TimeUnit.SECONDS,
-        java.util.concurrent.SynchronousQueue<Runnable>(),
-        ThreadFactory { r -> Thread(r, "hydrax-urgent").apply { isDaemon = true } },
-        ThreadPoolExecutor.CallerRunsPolicy()
-    ).apply { allowCoreThreadTimeOut(true) }
+    private val urgentExecutor: ThreadPoolExecutor by lazy {
+        ThreadPoolExecutor(
+            2, memoryProfile.urgentMaxThreads, 30, TimeUnit.SECONDS,
+            java.util.concurrent.SynchronousQueue<Runnable>(),
+            ThreadFactory { r -> Thread(r, "hydrax-urgent").apply { isDaemon = true } },
+            ThreadPoolExecutor.CallerRunsPolicy()
+        ).apply { allowCoreThreadTimeOut(true) }
+    }
 
-    private val fetchExecutor = ThreadPoolExecutor(
-        3, 3, 30, TimeUnit.SECONDS,
-        PriorityBlockingQueue<Runnable>(),
-        ThreadFactory { r -> Thread(r, "hydrax-prefetch").apply { isDaemon = true } }
-    ).apply { allowCoreThreadTimeOut(true) }
+    private val fetchExecutor: ThreadPoolExecutor by lazy {
+        ThreadPoolExecutor(
+            memoryProfile.prefetchThreads, memoryProfile.prefetchThreads, 30, TimeUnit.SECONDS,
+            PriorityBlockingQueue<Runnable>(),
+            ThreadFactory { r -> Thread(r, "hydrax-prefetch").apply { isDaemon = true } }
+        ).apply { allowCoreThreadTimeOut(true) }
+    }
 
     /** Pre-warms TLS + segment 0 (moov header) without prefetching seg 1 to avoid wasted bandwidth. */
     fun warmUp(baseUrl: String, md5Id: Int, resId: Int, size: Long) {
@@ -1240,6 +1399,10 @@ object HydraxInterceptor : Interceptor {
             // Free full pipe immediately when user seeks far away or switches videos.
             if (prevKey != null && (prevKey != vKey || kotlin.math.abs(index - prevIdx) > 2)) {
                 cancelStalePrefetches(vKey, index, prefetchAhead)
+                // When switching episodes/videos, immediately release previous episode's 2 MiB LOS buffers.
+                if (prevKey != vKey) {
+                    segmentCache.evictNotMatchingPrefix("$vKey|")
+                }
             }
         }
 
@@ -1468,6 +1631,8 @@ object HydraxInterceptor : Interceptor {
                         return StreamOutcome.RETRYABLE_ERROR
                     }
                     val input = body.byteStream()
+                    // Allocate backing 2 MiB array only after HTTP 200 & Content-Length validation pass.
+                    val targetData = target.data
                     var totalRead = 0
                     var scratchBuf: ByteArray? = null
                     while (true) {
@@ -1476,14 +1641,14 @@ object HydraxInterceptor : Interceptor {
                         }
                         val avail = target.availableBytes
                         if (totalRead >= avail) {
-                            // Zero-copy fast path: read directly from socket into target.data!
+                            // Zero-copy fast path: read directly from socket into targetData!
                             val maxChunk = minOf(STREAM_READ_BUF_BYTES, expectedLen - totalRead)
                             if (maxChunk <= 0) {
                                 // Peek for unexpected trailing bytes
                                 if (input.read() != -1) return StreamOutcome.RETRYABLE_ERROR
                                 break
                             }
-                            val n = input.read(target.data, totalRead, maxChunk)
+                            val n = input.read(targetData, totalRead, maxChunk)
                             if (n == -1) break
                             totalRead += n
                             target.advancePublished(totalRead)
@@ -1555,7 +1720,7 @@ object HydraxInterceptor : Interceptor {
                 .message("OK")
                 .header("Accept-Ranges", "bytes")
                 .header("Content-Length", effectiveSize.toString())
-                .body("".toResponseBody("video/mp4".toMediaTypeOrNull()))
+                .body("".toResponseBody(MEDIA_TYPE_MP4))
                 .build()
         }
 
@@ -1604,7 +1769,7 @@ object HydraxInterceptor : Interceptor {
         val contentLength = endInclusive - start + 1L
         val buffered = segmentSource.buffer()
         val body = object : ResponseBody() {
-            override fun contentType() = "video/mp4".toMediaTypeOrNull()
+            override fun contentType() = MEDIA_TYPE_MP4
             override fun contentLength() = contentLength
             override fun source() = buffered
         }

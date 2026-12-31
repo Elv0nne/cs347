@@ -126,8 +126,12 @@ class Anime47SettingsFragment : PreferenceFragmentCompat() {
                 width = ViewGroup.LayoutParams.MATCH_PARENT
                 height = ViewGroup.LayoutParams.WRAP_CONTENT
             }
+            // Only invoke android.view.View/ViewGroup methods (R8 keeps RecyclerView class name only).
             lv.isNestedScrollingEnabled = false
             lv.overScrollMode = View.OVER_SCROLL_NEVER
+            lv.clipToPadding = false
+            lv.clipChildren = false
+            lv.post { if (isAdded) lv.requestFocus() }
         }
     }
 }

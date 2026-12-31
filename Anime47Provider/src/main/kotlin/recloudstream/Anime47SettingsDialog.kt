@@ -55,7 +55,7 @@ class Anime47SettingsDialog : DialogFragment() {
         val window = dialog?.window ?: return
 
         val metrics = resources.displayMetrics
-        val desiredWidth = (340 * metrics.density).toInt()
+        val desiredWidth = (420 * metrics.density).toInt()
         val maxWidth = (metrics.widthPixels * 0.85).toInt()
         val width = min(desiredWidth, maxWidth)
 

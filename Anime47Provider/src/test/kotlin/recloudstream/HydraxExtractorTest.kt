@@ -382,4 +382,85 @@ class HydraxExtractorTest {
         assertEquals(c, orderedAfter.first())
         assertTrue(orderedAfter.contains(a))
     }
+
+    // ===================== Round 3: 32-bit armeabi-v7a TV 12 RAM/GC optimizations =====================
+
+    @Test
+    fun `Base64Codec decode handles whitespace, URL-safe chars, and rejects invalid chars`() {
+        val sample = byteArrayOf(0x00, 0xFB.toByte(), 0xFF.toByte(), 0x41, 0x42)
+        val encoded = Base64Codec.encode(sample, pad = true)
+        val withWs = "  ${encoded.substring(0, 3)}\n\t${encoded.substring(3)}  "
+        assertArrayEquals(sample, Base64Codec.decode(withWs))
+
+        val urlSafe = encoded.replace('+', '-').replace('/', '_').replace("=", "")
+        assertArrayEquals(sample, Base64Codec.decode(urlSafe))
+
+        assertArrayEquals(
+            encoded.toByteArray(Charsets.US_ASCII),
+            Base64Codec.encodeToAsciiBytes(sample, pad = true)
+        )
+
+        var threw = false
+        try {
+            Base64Codec.decode("AB\$D")
+        } catch (_: IllegalArgumentException) {
+            threw = true
+        }
+        assertTrue("Expected IllegalArgumentException for invalid Base64 char", threw)
+    }
+
+    @Test
+    fun `ProgressiveSegment allocates backing buffer lazily so cancelled prefetches allocate 0 bytes`() {
+        val seg = ProgressiveSegment(2 * 1024 * 1024, isPrefetch = true)
+        assertFalse("Backing 2 MiB array must not be allocated before download begins", seg.isBufferAllocated)
+        seg.markFailed()
+        assertFalse("Failing before reading must keep backing buffer unallocated", seg.isBufferAllocated)
+
+        val live = ProgressiveSegment(64, isPrefetch = false)
+        assertFalse(live.isBufferAllocated)
+        live.publish(byteArrayOf(1, 2, 3), 0, 3, 0)
+        assertTrue(live.isBufferAllocated)
+        assertEquals(3, live.availableBytes)
+    }
+
+    @Test
+    fun `ByteLruCache evictNotMatchingPrefix drops previous episode segments cleanly`() {
+        val cache = ByteLruCache(maxBytes = 100)
+        cache.put("ep1|0", ByteArray(20))
+        cache.put("ep1|1", ByteArray(20))
+        cache.put("ep2|0", ByteArray(25))
+        assertEquals(65L, cache.currentBytes())
+
+        val evicted = cache.evictNotMatchingPrefix("ep2|")
+        assertEquals(2, evicted)
+        assertEquals(25L, cache.currentBytes())
+        assertFalse(cache.contains("ep1|0"))
+        assertFalse(cache.contains("ep1|1"))
+        assertTrue(cache.contains("ep2|0"))
+    }
+
+    @Test
+    fun `computeMemoryProfile scales cache and prefetch safely for 32-bit 1-2GB Android TV 12`() {
+        val low1gb = HydraxPure.computeMemoryProfile(heapMb = 192L, cpuCores = 4)
+        assertEquals(12L * 1024 * 1024, low1gb.cacheMaxBytes)
+        assertEquals(1, low1gb.prefetchMin)
+        assertEquals(2, low1gb.prefetchDefault)
+        assertEquals(3, low1gb.prefetchMax)
+        assertEquals(2, low1gb.prefetchThreads)
+
+        val tv2gb = HydraxPure.computeMemoryProfile(heapMb = 256L, cpuCores = 4)
+        assertEquals(20L * 1024 * 1024, tv2gb.cacheMaxBytes)
+        assertEquals(2, tv2gb.prefetchDefault)
+        assertEquals(4, tv2gb.prefetchMax)
+        assertEquals(2, tv2gb.prefetchThreads)
+
+        val mid3gb = HydraxPure.computeMemoryProfile(heapMb = 384L, cpuCores = 4)
+        assertEquals(32L * 1024 * 1024, mid3gb.cacheMaxBytes)
+        assertEquals(2, mid3gb.prefetchThreads) // capped by 4 cores / 2
+
+        val high8gb = HydraxPure.computeMemoryProfile(heapMb = 768L, cpuCores = 8)
+        assertEquals(48L * 1024 * 1024, high8gb.cacheMaxBytes)
+        assertEquals(6, high8gb.prefetchMax)
+        assertEquals(3, high8gb.prefetchThreads)
+    }
 }

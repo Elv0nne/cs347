@@ -2,7 +2,6 @@ package recloudstream
 
 import android.content.SharedPreferences
 import android.util.Log
-import com.fasterxml.jackson.core.type.TypeReference
 import com.fasterxml.jackson.databind.DeserializationFeature
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
@@ -60,9 +59,14 @@ import java.net.URLEncoder
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
-private val mapper: ObjectMapper = jacksonObjectMapper().apply {
-    configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
+internal val sharedJsonMapper: ObjectMapper by lazy {
+    jacksonObjectMapper().apply {
+        configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
+    }
 }
+
+private val mapper: ObjectMapper get() = sharedJsonMapper
+private val MEDIA_TYPE_JSON = "application/json".toMediaTypeOrNull()
 
 // SỬA LỖI (structured concurrency): trong Kotlin coroutines, CancellationException LÀ
 // một subtype của Exception. Các khối "catch (e: Exception) { /* nuốt lỗi */ }" nằm bên
@@ -122,6 +126,53 @@ internal fun hasValidTsSyncAt(data: ByteArray, validLen: Int, offset: Int): Bool
 /** Pure helper: returns true for transient HTTP codes worth one fast retry on idempotent GETs. */
 internal fun isTransientHttpCode(code: Int): Boolean =
     code == 429 || code == 502 || code == 503 || code == 504
+
+/**
+ * Pure zero-reflection parser for episode data payloads (`"123"` or `"[123,456]"`).
+ * Avoids Jackson `TypeReference` + reflection allocations on every `onWatchProgress` tick and `loadLinks`.
+ */
+internal fun parseEpisodeIds(data: String): List<Int>? {
+    val trimmed = data.trim()
+    if (trimmed.isEmpty()) return null
+    if (trimmed[0] != '[') {
+        val single = trimmed.toIntOrNull() ?: return null
+        return listOf(single)
+    }
+    if (trimmed[trimmed.length - 1] != ']') return null
+    val out = ArrayList<Int>(4)
+    var i = 1
+    val end = trimmed.length - 1
+    while (i < end) {
+        while (i < end && (trimmed[i] == ' ' || trimmed[i] == ',' || trimmed[i] == '\t' || trimmed[i] == '\n' || trimmed[i] == '\r')) {
+            i++
+        }
+        if (i >= end) break
+        val start = i
+        if (trimmed[i] == '-') i++
+        while (i < end && trimmed[i] in '0'..'9') i++
+        if (i == start || (i == start + 1 && trimmed[start] == '-')) return null
+        val value = trimmed.substring(start, i).toIntOrNull() ?: return null
+        out.add(value)
+    }
+    return out
+}
+
+/** Pure zero-allocation parser returning the first episode ID from `"123"` or `"[123,456]"`. */
+internal fun parseFirstEpisodeId(data: String): Int? {
+    val trimmed = data.trim()
+    if (trimmed.isEmpty()) return null
+    if (trimmed[0] != '[') return trimmed.toIntOrNull()
+    if (trimmed[trimmed.length - 1] != ']') return null
+    var i = 1
+    val end = trimmed.length - 1
+    while (i < end && (trimmed[i] == ' ' || trimmed[i] == '\t' || trimmed[i] == '\n' || trimmed[i] == '\r')) i++
+    if (i >= end) return null
+    val start = i
+    if (trimmed[i] == '-') i++
+    while (i < end && trimmed[i] in '0'..'9') i++
+    if (i == start || (i == start + 1 && trimmed[start] == '-')) return null
+    return trimmed.substring(start, i).toIntOrNull()
+}
 
 /** Pure helper: finds the first valid MPEG-TS sync offset (3 consecutive 0x47 bytes spaced 188B apart). */
 internal fun findMpegTsOffset(data: ByteArray): Int {
@@ -198,10 +249,9 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
     private suspend fun detectApiBaseFromSite(): String? {
         return try {
             val html = app.get(mainUrl, interceptor = interceptor, timeout = 15).text
-            val jsPath = Regex("/assets/[A-Za-z0-9._-]*[Aa]pi[A-Za-z0-9._-]*\\.js")
-                .find(html)?.value ?: return null
+            val jsPath = apiJsPathRegex.find(html)?.value ?: return null
             val js = app.get(mainUrl + jsPath, interceptor = interceptor, timeout = 15).text
-            Regex("https://[a-zA-Z0-9.-]+/api").find(js)?.value
+            apiUrlRegex.find(js)?.value
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -214,7 +264,7 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
     override val hasDownloadSupport = true
     override val supportedTypes = setOf(TvType.Anime, TvType.Cartoon)
 
-    private val interceptor = CloudflareKiller()
+    private val interceptor by lazy { CloudflareKiller() }
 
     // HIỆU NĂNG: scope nền riêng (SupervisorJob + IO dispatcher) cho các tác vụ
     // "best effort", không ảnh hưởng tới nội dung chính (điểm danh, lưu lịch sử xem).
@@ -313,8 +363,7 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
             val headers = getAuthHeaders()
             if (!headers.containsKey("Authorization")) return // chưa đăng nhập, bỏ qua
 
-            val body = toJson(mapOf("episode_id" to episodeId))
-                .toRequestBody("application/json".toMediaTypeOrNull())
+            val body = "{\"episode_id\":$episodeId}".toRequestBody(MEDIA_TYPE_JSON)
 
             app.post(
                 "${apiBase()}/profile/history/mark-episode",
@@ -348,16 +397,10 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
     override suspend fun onWatchProgress(data: String, positionMs: Long, durationMs: Long) {
         if (durationMs <= 0L || positionMs <= 0L) return // tránh chia cho 0 / dữ liệu chưa sẵn sàng
 
-        val resolvedEpisodeId: Int = try {
-            if (data.startsWith("[")) {
-                mapper.readValue(data, object : TypeReference<List<Int>>() {}).firstOrNull()
-            } else {
-                data.toInt()
-            }
-        } catch (e: Exception) {
-            logW(TAG) { "onWatchProgress: không parse được data='$data' thành episodeId: ${e.message}" }
-            null
-        } ?: return
+        val resolvedEpisodeId: Int = parseFirstEpisodeId(data) ?: run {
+            logW(TAG) { "onWatchProgress: không parse được data='$data' thành episodeId" }
+            return
+        }
 
         val progressSeconds = (positionMs / 1000L).toInt()
         if (progressSeconds <= 0) return // chưa xem gì đáng kể, không cần báo
@@ -408,18 +451,9 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
             return
         }
 
-        val body = toJson(
-            mapOf(
-                "episode_id" to episodeId,
-                "progress_seconds" to progressSeconds,
-                // Mirror hành vi heartbeat ~30s của web thật (xem ghi chú tại
-                // dailyCheckinDone) — giá trị cố định 30 khớp với những gì
-                // DevTools quan sát được từ web, độc lập với chu kỳ ticker thực
-                // tế phía app (15s) vì server chỉ quan tâm progress_seconds tích
-                // luỹ, không quan tâm khoảng cách thời gian thật giữa 2 lần gọi.
-                "seconds_watched" to 30
-            )
-        ).toRequestBody("application/json".toMediaTypeOrNull())
+        // Mirror hành vi heartbeat ~30s của web thật (xem ghi chú tại dailyCheckinDone).
+        val body = "{\"episode_id\":$episodeId,\"progress_seconds\":$progressSeconds,\"seconds_watched\":30}"
+            .toRequestBody(MEDIA_TYPE_JSON)
 
         val response = app.post(
             "${apiBase()}/dcc/watch-progress",
@@ -449,10 +483,9 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
             return
         }
 
-        Log.d(
-            TAG,
+        logD(TAG) {
             "postWatchProgress: đã báo episodeId=$episodeId progress_seconds=$progressSeconds code=${response.code}"
-        )
+        }
     }
 
     // GHI CHÚ BẢO MẬT (không sửa trong bản này để tránh phá vỡ UI cài đặt đang hoạt
@@ -613,7 +646,7 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
             try {
                 logD(TAG) { "ensureToken: gọi POST ${resolvedApiBase ?: apiBaseUrl}/auth/login" }
                 val body = toJson(LoginRequest(email, password))
-                    .toRequestBody("application/json".toMediaTypeOrNull())
+                    .toRequestBody(MEDIA_TYPE_JSON)
 
                 val response = app.post(
                     "${apiBase()}/auth/login",
@@ -629,7 +662,7 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
 
                 val loginResponse: LoginResponse = mapper.readValue(
                     response.text,
-                    object : TypeReference<LoginResponse>() {}
+                    LoginResponse::class.java
                 )
                 val newToken = loginResponse.access_token
                 if (!newToken.isNullOrBlank()) {
@@ -709,7 +742,7 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
     private suspend inline fun <reified T> fetchApi(url: String): T {
         apiCacheGet(url)?.let { cached ->
             try {
-                return mapper.readValue(cached, object : TypeReference<T>() {})
+                return mapper.readValue(cached, T::class.java)
             } catch (e: Exception) { /* cache hỏng -> tải lại bình thường */ }
         }
         logD(TAG) { "fetchApi: GET url=$url" }
@@ -773,7 +806,7 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
         }
 
         return try {
-            mapper.readValue(text, object : TypeReference<T>() {}).also { apiCachePut(url, text) }
+            mapper.readValue(text, T::class.java).also { apiCachePut(url, text) }
         } catch (e: Exception) {
             Log.e(TAG, "fetchApi: THẤT BẠI - không parse được JSON từ url=$url: ${e.message}. 300 ký tự đầu response: ${text.take(300)}", e)
             throw e
@@ -963,7 +996,7 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
                     .groupBy { it.number!! }
                     .map { (number, items) ->
                         val ids = items.map { it.id }.distinct()
-                        val data = toJson(ids)
+                        val data = ids.joinToString(prefix = "[", postfix = "]")
                         newEpisode(data) {
                             this.name = "Tập $number"
                             this.episode = number
@@ -1024,14 +1057,8 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
     ): Boolean {
         logD(TAG) { "loadLinks: BẮT ĐẦU data=$data" }
 
-        val episodeIds: List<Int> = try {
-            if (data.startsWith("[")) {
-                mapper.readValue(data, object : TypeReference<List<Int>>() {})
-            } else {
-                listOf(data.toInt())
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "loadLinks: DỪNG - không parse được data='$data' thành episodeId(s): ${e.message}", e)
+        val episodeIds: List<Int> = parseEpisodeIds(data) ?: run {
+            Log.e(TAG, "loadLinks: DỪNG - không parse được data='$data' thành episodeId(s)")
             return false
         }
 
@@ -1343,13 +1370,11 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
         if (extractorLink.url.contains(HydraxExtractor.RELAY_HOST)) {
             return HydraxInterceptor
         }
+        return feVideoInterceptor
+    }
 
-        // HIỆU NĂNG: regex/interceptor CDN "nonprofit.asia" chỉ thực sự cần thiết cho các
-        // link không phải Hydrax. Dùng cdnFixRegex ở cấp companion (biên dịch 1 lần duy
-        // nhất khi class được load) thay vì tạo Regex mới mỗi lần getVideoInterceptor()
-        // được gọi (tức mỗi ExtractorLink của mỗi tập/mỗi server) — tránh chi phí compile
-        // regex lặp lại không cần thiết.
-        return Interceptor { chain ->
+    // Reusable interceptor instance for FE/nonprofit.asia streams (avoids per-link lambda allocation).
+    private val feVideoInterceptor = Interceptor { chain ->
             var request = chain.request()
 
             // SỬA LỖI (root cause thật sự của "Sorry, you have been blocked" trên CDN
@@ -1649,15 +1674,14 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
                 } else if (offset > 0) {
                     source.skip(offset.toLong())
 
-                    // Zero-allocation 1-byte sync verification immediately after skip.
-                    val verifyByte: Byte? = runCatching {
-                        val verifyPeek = source.peek()
-                        try {
-                            if (verifyPeek.request(1L)) verifyPeek.buffer[0L] else null
-                        } finally {
-                            verifyPeek.close()
-                        }
-                    }.getOrNull()
+                    // Zero-allocation 1-byte sync verification directly from Okio's already-buffered source.
+                    val verifyByte: Byte? = if (source.buffer.size >= 1L) {
+                        source.buffer[0L]
+                    } else {
+                        runCatching {
+                            if (source.request(1L)) source.buffer[0L] else null
+                        }.getOrNull()
+                    }
                     if (verifyByte != null && verifyByte != 0x47.toByte()) {
                         StreamHealthStats.offsetVerifyFailed.incrementAndGet()
                         lastGoodOffsetByHost.remove(cdnHost)
@@ -1704,7 +1728,6 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
                 response
             }
         }
-    }
 
     // SỬA LỖI (build): Kotlin chỉ cho phép 1 companion object mỗi class — trước đây có
     // 2 khai báo "companion object" tách biệt (1 ẩn danh cho cdnFixRegex, 1 tên
@@ -1720,23 +1743,23 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
         // sự bị treo.
         const val EPISODE_TIMEOUT_MS = 35_000L
 
-        // Biên dịch 1 lần duy nhất cho toàn bộ vòng đời class thay vì mỗi lần gọi
-        // getVideoInterceptor().
+        // Biên dịch 1 lần duy nhất cho toàn bộ vòng đời class thay vì mỗi lần gọi.
         private val cdnFixRegex = Regex("nonprofit\\.asia|cdn\\d+\\.nonprofit")
+        private val apiJsPathRegex = Regex("/assets/[A-Za-z0-9._-]*[Aa]pi[A-Za-z0-9._-]*\\.js")
+        private val apiUrlRegex = Regex("https://[a-zA-Z0-9.-]+/api")
 
-        // HIỆU NĂNG: 1 OkHttpClient dùng chung cho toàn bộ vòng đời class, thay vì tạo
-        // mới mỗi lần fallback CDN kích hoạt bên trong getVideoInterceptor() — xem ghi
-        // chú đầy đủ tại điểm dùng. Có timeout tường minh để tránh 1 fallback request
-        // treo vô hạn chiếm giữ thread OkHttp đang xử lý response cho ExoPlayer.
-        private val fallbackOkHttpClient = OkHttpClient.Builder()
-            .connectionPool(okhttp3.ConnectionPool(8, 5, java.util.concurrent.TimeUnit.MINUTES))
-            .dispatcher(okhttp3.Dispatcher().apply { maxRequests = 24; maxRequestsPerHost = 10 })
-            .protocols(listOf(okhttp3.Protocol.HTTP_2, okhttp3.Protocol.HTTP_1_1))
-            .retryOnConnectionFailure(true)
-            .connectTimeout(6, java.util.concurrent.TimeUnit.SECONDS)
-            .readTimeout(12, java.util.concurrent.TimeUnit.SECONDS)
-            .writeTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
-            .build()
+        // Lazy fallback client: only allocated if fast-path + 64 KiB peek both fail to find TS sync.
+        private val fallbackOkHttpClient: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .connectionPool(okhttp3.ConnectionPool(4, 3, java.util.concurrent.TimeUnit.MINUTES))
+                .dispatcher(okhttp3.Dispatcher().apply { maxRequests = 12; maxRequestsPerHost = 6 })
+                .protocols(listOf(okhttp3.Protocol.HTTP_2, okhttp3.Protocol.HTTP_1_1))
+                .retryOnConnectionFailure(true)
+                .connectTimeout(6, java.util.concurrent.TimeUnit.SECONDS)
+                .readTimeout(12, java.util.concurrent.TimeUnit.SECONDS)
+                .writeTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
+                .build()
+        }
 
         // SỬA LỖI (root cause thật sự: cửa sổ peek quá nhỏ, không phải TLS
         // fingerprinting): log thực tế cho thấy offset đồng bộ MPEG-TS thật của mọi
@@ -1831,6 +1854,7 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
 
             /** Gọi sau mỗi segment nonprofit.asia xử lý xong; tự log tổng hợp mỗi N segment. */
             fun maybeLogSummary(tag: String) {
+                if (!Log.isLoggable(tag, Log.DEBUG)) return
                 val n = nonprofitSegments.get()
                 if (n > 0 && n % LOG_EVERY_N_SEGMENTS == 0L) {
                     val avgMs = if (n > 0) totalProcessingMs.get() / n else 0

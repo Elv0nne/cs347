@@ -124,4 +124,23 @@ class Anime47ProviderTest {
         assertFalse(isTransientHttpCode(416))
         assertFalse(isTransientHttpCode(500))
     }
+
+    @Test
+    fun `parseEpisodeIds and parseFirstEpisodeId handle single, array, whitespace, and invalid inputs`() {
+        assertEquals(listOf(42), parseEpisodeIds("42"))
+        assertEquals(listOf(42), parseEpisodeIds(" 42 "))
+        assertEquals(listOf(10, 20, 30), parseEpisodeIds("[10,20,30]"))
+        assertEquals(listOf(10, 20), parseEpisodeIds("[ 10 , 20 ]"))
+        assertEquals(emptyList<Int>(), parseEpisodeIds("[]"))
+        assertNull(parseEpisodeIds(""))
+        assertNull(parseEpisodeIds("[10,abc]"))
+        assertNull(parseEpisodeIds("[10"))
+
+        assertEquals(42, parseFirstEpisodeId("42"))
+        assertEquals(10, parseFirstEpisodeId("[10,20,30]"))
+        assertEquals(10, parseFirstEpisodeId("[ 10, 20 ]"))
+        assertNull(parseFirstEpisodeId("[]"))
+        assertNull(parseFirstEpisodeId(""))
+        assertNull(parseFirstEpisodeId("[abc]"))
+    }
 }
