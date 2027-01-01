@@ -43,6 +43,7 @@ import okio.Timeout
 import okio.buffer
 import java.io.IOException
 import java.io.InterruptedIOException
+import java.net.InetAddress
 import java.net.URI
 import java.net.URLDecoder
 import java.security.MessageDigest
@@ -287,6 +288,73 @@ internal object HydraxCrypto {
 }
 
 /**
+ * Bounded pool of fixed-size 2 MiB [ByteArray] fragment buffers.
+ * Eliminates ART Large Object Space (LOS) `mmap`/`munmap`/page-fault churn & GC pauses
+ * during continuous playback and rapid seeking on 32-bit Android TV 12 boxes.
+ */
+internal class FragmentBufferPool(
+    private val fragmentSize: Int = HydraxPure.FRAGMENT_SIZE.toInt(),
+    private val maxSpareBuffers: Int = 2
+) {
+    private val spare = ArrayDeque<ByteArray>(maxSpareBuffers)
+
+    fun acquire(requestedSize: Int): RefCountedBuffer {
+        if (requestedSize != fragmentSize || maxSpareBuffers <= 0) {
+            return RefCountedBuffer(ByteArray(requestedSize), pool = null)
+        }
+        val reused = synchronized(this) {
+            if (spare.isEmpty()) null else spare.removeLast()
+        }
+        return RefCountedBuffer(reused ?: ByteArray(fragmentSize), pool = this)
+    }
+
+    internal fun recycle(bytes: ByteArray) {
+        if (bytes.size != fragmentSize || maxSpareBuffers <= 0) return
+        synchronized(this) {
+            if (spare.size < maxSpareBuffers) {
+                spare.addLast(bytes)
+            }
+        }
+    }
+
+    fun clear() {
+        synchronized(this) { spare.clear() }
+    }
+
+    fun spareCount(): Int = synchronized(this) { spare.size }
+}
+
+/**
+ * Reference-counted byte buffer backing a [ProgressiveSegment] or [PooledByteLruCache] entry.
+ * Returns its 2 MiB array to [FragmentBufferPool] only when every reader, loader, and cache
+ * reference has released it — preventing use-after-free while achieving near-zero GC churn.
+ */
+internal class RefCountedBuffer(
+    val bytes: ByteArray,
+    private val pool: FragmentBufferPool? = null
+) {
+    private val refs = AtomicInteger(1)
+
+    fun refCount(): Int = refs.get()
+
+    /** Atomically increments reference count if still alive (> 0). */
+    fun retain(): Boolean {
+        while (true) {
+            val cur = refs.get()
+            if (cur <= 0) return false
+            if (refs.compareAndSet(cur, cur + 1)) return true
+        }
+    }
+
+    /** Decrements reference count; recycles backing array to pool once the last owner releases. */
+    fun release() {
+        if (refs.decrementAndGet() == 0) {
+            pool?.recycle(bytes)
+        }
+    }
+}
+
+/**
  * Pure-Kotlin progressive segment buffer enabling zero-copy streaming reads while a 2 MiB
  * Abyss segment is still downloading.
  *
@@ -294,24 +362,38 @@ internal object HydraxCrypto {
  * - [data] indices `[0, publishedLen)` are immutable once published.
  * - [publishedLen] is monotonically non-decreasing (so retries never overwrite already-streamed bytes).
  * - Multiple concurrent readers (e.g. moov detector + ExoPlayer Range requests) share one download.
+ * - Pooled 2 MiB buffers are ref-counted via [RefCountedBuffer] and recycled only once all owners finish.
  */
 internal class ProgressiveSegment private constructor(
-    initialData: ByteArray?,
+    initialBuffer: RefCountedBuffer?,
     val expectedLen: Int,
     initialPublished: Int,
     initialComplete: Boolean,
-    @Volatile internal var isPrefetch: Boolean = false
+    @Volatile internal var isPrefetch: Boolean = false,
+    private val bufferPool: FragmentBufferPool? = null,
+    initialOwners: Int = 1,
+    initialReaders: Int = 0
 ) {
     @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
     private val lock = Object()
 
     // Lazy 2 MiB backing array: cancelled queued prefetches and failed HTTP attempts never allocate LOS memory.
-    @Volatile private var _data: ByteArray? = initialData
-    internal val isBufferAllocated: Boolean get() = _data != null
+    @Volatile private var _buffer: RefCountedBuffer? = initialBuffer
+    @Volatile private var released: Boolean = false
+    private var liveOwners: Int = initialOwners
+    private var loaderFinished: Boolean = false
+
+    internal val isBufferAllocated: Boolean get() = _buffer != null
     internal val data: ByteArray
-        get() = _data ?: synchronized(lock) {
-            _data ?: ByteArray(expectedLen).also { _data = it }
-        }
+        get() = (_buffer ?: synchronized(lock) {
+            _buffer ?: allocateBufferLocked()
+        }).bytes
+
+    private fun allocateBufferLocked(): RefCountedBuffer {
+        val buf = bufferPool?.acquire(expectedLen) ?: RefCountedBuffer(ByteArray(expectedLen), null)
+        _buffer = buf
+        return buf
+    }
 
     @Volatile private var publishedLen: Int = initialPublished
     @Volatile private var complete: Boolean = initialComplete
@@ -320,15 +402,47 @@ internal class ProgressiveSegment private constructor(
     @Volatile internal var cancelled: Boolean = false
     @Volatile internal var activeCall: Call? = null
     @Volatile internal var secondaryCall: Call? = null
-    private val readers = AtomicInteger(0)
+    private val readers = AtomicInteger(initialReaders)
     private val waiters = AtomicInteger(0)
 
-    constructor(expectedLen: Int, isPrefetch: Boolean = false) :
-        this(null, expectedLen, 0, false, isPrefetch)
+    constructor(
+        expectedLen: Int,
+        isPrefetch: Boolean = false,
+        bufferPool: FragmentBufferPool? = null
+    ) : this(
+        initialBuffer = null,
+        expectedLen = expectedLen,
+        initialPublished = 0,
+        initialComplete = false,
+        isPrefetch = isPrefetch,
+        bufferPool = bufferPool,
+        initialOwners = 1,
+        initialReaders = 0
+    )
 
     companion object {
         fun completed(bytes: ByteArray): ProgressiveSegment =
-            ProgressiveSegment(bytes, bytes.size, bytes.size, true, isPrefetch = false)
+            ProgressiveSegment(
+                initialBuffer = RefCountedBuffer(bytes, null),
+                expectedLen = bytes.size,
+                initialPublished = bytes.size,
+                initialComplete = true,
+                isPrefetch = false,
+                initialOwners = 1,
+                initialReaders = 0
+            )
+
+        /** Adopts an already-retained [RefCountedBuffer] for a single reader (released on [detachReader]). */
+        fun completedRetained(buf: RefCountedBuffer): ProgressiveSegment =
+            ProgressiveSegment(
+                initialBuffer = buf,
+                expectedLen = buf.bytes.size,
+                initialPublished = buf.bytes.size,
+                initialComplete = true,
+                isPrefetch = false,
+                initialOwners = 1,
+                initialReaders = 1
+            )
     }
 
     val isComplete: Boolean get() = complete
@@ -336,12 +450,51 @@ internal class ProgressiveSegment private constructor(
     val availableBytes: Int get() = publishedLen
     val activeReaderCount: Int get() = readers.get()
 
-    fun attachReader() {
-        readers.incrementAndGet()
+    /** Attaches a reader reference. Returns `false` if this segment was already released/recycled. */
+    fun attachReader(): Boolean {
+        synchronized(lock) {
+            if (released) return false
+            liveOwners++
+            readers.incrementAndGet()
+            return true
+        }
     }
 
     fun detachReader() {
         readers.decrementAndGet()
+        releaseOwner()
+    }
+
+    /** Releases the loader's ownership ref (called once in the loader thread's `finally` block). */
+    fun finishLoader() {
+        synchronized(lock) {
+            if (loaderFinished) return
+            loaderFinished = true
+            releaseOwnerLocked()
+        }
+    }
+
+    private fun releaseOwner() {
+        synchronized(lock) {
+            releaseOwnerLocked()
+        }
+    }
+
+    private fun releaseOwnerLocked() {
+        if (liveOwners > 0 && --liveOwners == 0) {
+            released = true
+            val buf = _buffer
+            _buffer = null
+            buf?.release()
+        }
+    }
+
+    /** Returns a retained reference to the backing buffer for insertion into [PooledByteLruCache]. */
+    fun retainBufferForCache(): RefCountedBuffer? {
+        synchronized(lock) {
+            val buf = _buffer ?: return null
+            return if (buf.retain()) buf else null
+        }
     }
 
     /** Promotes an in-flight prefetch segment so seek/window changes never cancel it. */
@@ -381,10 +534,10 @@ internal class ProgressiveSegment private constructor(
         val clampedEnd = minOf(streamOffset + count, expectedLen)
         if (clampedEnd <= publishedLen) return
         synchronized(lock) {
-            if (complete || failed) return
+            if (complete || failed || released) return
             val cur = publishedLen
             if (clampedEnd <= cur) return
-            val dst = _data ?: ByteArray(expectedLen).also { _data = it }
+            val dst = (_buffer ?: allocateBufferLocked()).bytes
             val copyStartStream = maxOf(streamOffset, cur)
             val skipInSrc = copyStartStream - streamOffset
             val copyLen = clampedEnd - copyStartStream
@@ -395,15 +548,29 @@ internal class ProgressiveSegment private constructor(
     }
 
     /** Zero-copy handoff when a completed immutable buffer is already present in LRU cache. */
-    fun publishCompleted(existingBytes: ByteArray): Boolean {
+    fun publishCompleted(existingBytes: ByteArray): Boolean =
+        publishCompletedBuffer(RefCountedBuffer(existingBytes, null))
+
+    /** Zero-copy handoff adopting an already-retained [RefCountedBuffer]. */
+    fun publishCompletedBuffer(existingBuf: RefCountedBuffer): Boolean {
+        val existingBytes = existingBuf.bytes
         if (existingBytes.size != expectedLen) {
             publish(existingBytes, 0, existingBytes.size, 0)
+            existingBuf.release()
             return markComplete()
         }
         synchronized(lock) {
-            if (failed) return false
-            if (complete) return true
-            _data = existingBytes
+            if (failed || released) {
+                existingBuf.release()
+                return false
+            }
+            if (complete) {
+                existingBuf.release()
+                return true
+            }
+            val old = _buffer
+            _buffer = existingBuf
+            old?.release()
             publishedLen = expectedLen
             complete = true
             activeCall = null
@@ -490,10 +657,19 @@ internal class ByteLruCache(private val maxBytes: Long) {
     @Synchronized fun put(key: String, value: ByteArray) {
         map.put(key, value)?.let { bytes -= it.size }
         bytes += value.size
+        trimToMaxBytesLocked(maxBytes, keepKey = key)
+    }
+
+    @Synchronized fun trimToMaxBytes(targetBytes: Long) {
+        trimToMaxBytesLocked(maxOf(0L, targetBytes), keepKey = null)
+    }
+
+    private fun trimToMaxBytesLocked(limit: Long, keepKey: String?) {
         val iter = map.entries.iterator()
-        while (bytes > maxBytes && map.size > 1 && iter.hasNext()) {
+        while (bytes > limit && iter.hasNext()) {
             val e = iter.next()
-            if (e.key == key) continue
+            if (e.key == keepKey && map.size == 1) break
+            if (e.key == keepKey) continue
             bytes -= e.value.size
             iter.remove()
         }
@@ -501,7 +677,130 @@ internal class ByteLruCache(private val maxBytes: Long) {
 }
 
 /**
- * Lightweight EWMA throughput & adaptive prefetch calculator + CDN host health tracker.
+ * Dynamic JVM heap pressure guard shared by HY and FE streaming engines.
+ * Allows maximum aggressive caching/prefetching when heap headroom is plentiful while
+ * self-throttling & trimming caches gracefully under tight memory pressure (zero OOM risk).
+ */
+internal object MemoryPressureGuard {
+    internal enum class PressureLevel { NORMAL, ELEVATED, CRITICAL }
+
+    private const val CHECK_INTERVAL_MS = 500L
+    @Volatile private var lastCheckMs = 0L
+    @Volatile private var cachedLevel = PressureLevel.NORMAL
+
+    internal fun assess(maxMemBytes: Long, usedMemBytes: Long): PressureLevel {
+        if (maxMemBytes <= 0L) return PressureLevel.NORMAL
+        val clampedUsed = usedMemBytes.coerceIn(0L, maxMemBytes)
+        val freeRatio = (maxMemBytes - clampedUsed).toDouble() / maxMemBytes.toDouble()
+        return when {
+            freeRatio >= 0.22 -> PressureLevel.NORMAL
+            freeRatio >= 0.14 -> PressureLevel.ELEVATED
+            else -> PressureLevel.CRITICAL
+        }
+    }
+
+    fun currentLevel(): PressureLevel {
+        val now = System.currentTimeMillis()
+        if (now - lastCheckMs < CHECK_INTERVAL_MS) return cachedLevel
+        lastCheckMs = now
+        val rt = Runtime.getRuntime()
+        val used = rt.totalMemory() - rt.freeMemory()
+        val level = assess(rt.maxMemory(), used)
+        cachedLevel = level
+        return level
+    }
+}
+
+/**
+ * Pure helper shared by HY and FE read loops to detect mid-stream zombie/throttled connections
+ * that deliver a tiny initial trickle (defeating TTFB hedging & readTimeout) while stalling playback.
+ */
+internal fun isTrickleStalled(
+    elapsedMs: Long,
+    bytesReadInAttempt: Long,
+    totalRead: Int,
+    expectedLen: Int
+): Boolean {
+    if (elapsedMs < 3_500L) return false
+    if (expectedLen - totalRead <= 256 * 1024) return false // Almost finished; let it complete.
+    val bytesPerSec = (bytesReadInAttempt * 1000L) / elapsedMs
+    return bytesPerSec < 96L * 1024L // < 96 KiB/s (< 0.77 Mbps) -> clear throttled/zombie socket
+}
+
+/**
+ * Ref-counted LRU byte cache backed by [RefCountedBuffer].
+ * Retains on `getRetained()` / `put()` and releases on overwrite/eviction/clear so evicted
+ * 2 MiB arrays recycle straight into [FragmentBufferPool] once active readers finish.
+ */
+internal class PooledByteLruCache(private val maxBytes: Long) {
+    private val map = LinkedHashMap<String, RefCountedBuffer>(32, 0.75f, true)
+    private var bytes = 0L
+
+    @Synchronized
+    fun getRetained(key: String): RefCountedBuffer? {
+        val hit = map[key] ?: return null
+        return if (hit.retain()) hit else null
+    }
+
+    @Synchronized fun contains(key: String): Boolean = map.containsKey(key)
+    @Synchronized fun currentBytes(): Long = bytes
+
+    @Synchronized
+    fun evictNotMatchingPrefix(prefix: String): Int {
+        var removed = 0
+        val iter = map.entries.iterator()
+        while (iter.hasNext()) {
+            val e = iter.next()
+            if (!e.key.startsWith(prefix)) {
+                bytes -= e.value.bytes.size
+                e.value.release()
+                iter.remove()
+                removed++
+            }
+        }
+        return removed
+    }
+
+    @Synchronized
+    fun clear() {
+        for (buf in map.values) {
+            buf.release()
+        }
+        map.clear()
+        bytes = 0L
+    }
+
+    /** Stores an ALREADY-RETAINED [RefCountedBuffer] (caller transfers 1 ref to the cache). */
+    @Synchronized
+    fun putRetained(key: String, value: RefCountedBuffer) {
+        map.put(key, value)?.let { old ->
+            bytes -= old.bytes.size
+            old.release()
+        }
+        bytes += value.bytes.size
+        trimToMaxBytesLocked(maxBytes, keepKey = key)
+    }
+
+    @Synchronized
+    fun trimToMaxBytes(targetBytes: Long) {
+        trimToMaxBytesLocked(maxOf(0L, targetBytes), keepKey = null)
+    }
+
+    private fun trimToMaxBytesLocked(limit: Long, keepKey: String?) {
+        val iter = map.entries.iterator()
+        while (bytes > limit && iter.hasNext()) {
+            val e = iter.next()
+            if (e.key == keepKey && map.size == 1) break
+            if (e.key == keepKey) continue
+            bytes -= e.value.bytes.size
+            e.value.release()
+            iter.remove()
+        }
+    }
+}
+
+/**
+ * Lightweight EWMA throughput & 4-tier adaptive prefetch calculator.
  * Pure Kotlin so it is directly unit-testable on the JVM.
  */
 internal class AdaptivePrefetchController(
@@ -524,11 +823,13 @@ internal class AdaptivePrefetchController(
 
     fun currentAhead(): Int {
         val bps = ewmaBytesPerSec
+        val highAhead = maxOf(defaultAhead, maxAhead - 1)
         return when {
             bps <= 0.0 -> defaultAhead
             bps < 1_500_000.0 -> minAhead       // < 1.5 MB/s: protect foreground segment
-            bps < 4_000_000.0 -> defaultAhead   // 1.5–4 MB/s: balanced 8 MiB buffer
-            else -> maxAhead                     // > 4 MB/s: 12 MiB buffer for stutter-free seeking
+            bps < 4_000_000.0 -> defaultAhead   // 1.5–4 MB/s: balanced buffer
+            bps < 8_000_000.0 -> highAhead      // 4–8 MB/s: expanded lookahead
+            else -> maxAhead                     // >= 8 MB/s: full lookahead for instant seeking
         }
     }
 
@@ -614,6 +915,35 @@ internal class HostHealthTracker {
             }.thenBy { (idx, _) -> idx }
         ).map { it.value }
     }
+
+    /**
+     * Multi-mirror striping selector for parallel background prefetches:
+     * distributes prefetches across all healthy mirrors within 2x of the fastest mirror's speed
+     * (plus untried healthy mirrors) to multiply aggregate bandwidth and continuously measure mirrors.
+     */
+    fun pickPrefetchMirror(
+        orderedCandidates: List<String>,
+        prefetchOffset: Int,
+        nowMs: Long = System.currentTimeMillis()
+    ): String {
+        if (orderedCandidates.size <= 1) return orderedCandidates.first()
+        val fastestUrl = orderedCandidates.first()
+        val fastestSpeed = statsMap[fastestUrl]?.ewmaMsPerMiB?.takeIf { it > 0.0 }
+            ?: UNTRIED_BASELINE_MS_PER_MIB
+        val eligible = ArrayList<String>(orderedCandidates.size)
+        for (url in orderedCandidates) {
+            val s = statsMap[url]
+            val coolingDown = s != null && s.consecutiveFailures > 0 && nowMs - s.lastFailureMs < failureCooldownMs
+            if (coolingDown) continue
+            val speed = s?.ewmaMsPerMiB ?: 0.0
+            if (speed <= 0.0 || speed <= fastestSpeed * 2.0) {
+                eligible.add(url)
+            }
+        }
+        if (eligible.isEmpty()) return fastestUrl
+        val slot = (maxOf(1, prefetchOffset) - 1) % eligible.size
+        return eligible[slot]
+    }
 }
 
 /**
@@ -650,6 +980,7 @@ internal object HydraxPure {
 
     internal data class MemoryProfile(
         val cacheMaxBytes: Long,
+        val poolMaxSpareBuffers: Int,
         val prefetchMin: Int,
         val prefetchDefault: Int,
         val prefetchMax: Int,
@@ -661,19 +992,21 @@ internal object HydraxPure {
     )
 
     /**
-     * Scales segment LRU cache, prefetch depth, and thread pools to device heap & CPU cores.
-     * Prevents 32-bit armeabi-v7a Android TV 12 boxes (1-2 GB RAM, 192-256 MB largeHeap) from
-     * piling up >100 MiB of 2 MiB LOS ByteArrays alongside ExoPlayer + Coil.
+     * Scales segment LRU cache, buffer pool, prefetch depth, and thread pools to device heap & CPU cores.
+     * Paired with [MemoryPressureGuard] so high-headroom devices (including 2.8-3 GB Android TVs)
+     * get deep zero-stutter lookahead while automatically trimming under memory pressure.
      */
     internal fun computeMemoryProfile(heapMb: Long, cpuCores: Int): MemoryProfile {
         val safeCores = maxOf(1, cpuCores)
-        val scaledPrefetchThreads = minOf(3, maxOf(2, safeCores / 2))
+        val midPrefetchThreads = minOf(3, maxOf(2, safeCores / 2))
+        val highPrefetchThreads = minOf(4, maxOf(3, safeCores / 2))
         return when {
             heapMb <= 192L -> MemoryProfile(
-                cacheMaxBytes = 12L * 1024 * 1024,
+                cacheMaxBytes = 14L * 1024 * 1024,
+                poolMaxSpareBuffers = 1,
                 prefetchMin = 1,
                 prefetchDefault = 2,
-                prefetchMax = 3,
+                prefetchMax = 4,
                 prefetchThreads = 2,
                 urgentMaxThreads = 4,
                 okHttpMaxIdleConns = 8,
@@ -681,36 +1014,39 @@ internal object HydraxPure {
                 okHttpMaxRequestsPerHost = 6
             )
             heapMb <= 288L -> MemoryProfile(
-                cacheMaxBytes = 20L * 1024 * 1024,
-                prefetchMin = 2,
-                prefetchDefault = 2,
-                prefetchMax = 4,
-                prefetchThreads = 2,
-                urgentMaxThreads = 4,
-                okHttpMaxIdleConns = 10,
-                okHttpMaxRequests = 20,
-                okHttpMaxRequestsPerHost = 8
-            )
-            heapMb <= 512L -> MemoryProfile(
-                cacheMaxBytes = 32L * 1024 * 1024,
+                cacheMaxBytes = 26L * 1024 * 1024,
+                poolMaxSpareBuffers = 2,
                 prefetchMin = 2,
                 prefetchDefault = 3,
                 prefetchMax = 5,
-                prefetchThreads = scaledPrefetchThreads,
-                urgentMaxThreads = 6,
+                prefetchThreads = 3,
+                urgentMaxThreads = 4,
                 okHttpMaxIdleConns = 12,
                 okHttpMaxRequests = 24,
+                okHttpMaxRequestsPerHost = 8
+            )
+            heapMb <= 512L -> MemoryProfile(
+                cacheMaxBytes = 44L * 1024 * 1024,
+                poolMaxSpareBuffers = 3,
+                prefetchMin = 2,
+                prefetchDefault = 4,
+                prefetchMax = 8,
+                prefetchThreads = midPrefetchThreads,
+                urgentMaxThreads = 6,
+                okHttpMaxIdleConns = 14,
+                okHttpMaxRequests = 28,
                 okHttpMaxRequestsPerHost = 10
             )
             else -> MemoryProfile(
-                cacheMaxBytes = 48L * 1024 * 1024,
-                prefetchMin = 2,
-                prefetchDefault = 4,
-                prefetchMax = 6,
-                prefetchThreads = scaledPrefetchThreads,
+                cacheMaxBytes = 72L * 1024 * 1024,
+                poolMaxSpareBuffers = 3,
+                prefetchMin = 3,
+                prefetchDefault = 5,
+                prefetchMax = 10,
+                prefetchThreads = highPrefetchThreads,
                 urgentMaxThreads = 6,
                 okHttpMaxIdleConns = 16,
-                okHttpMaxRequests = 32,
+                okHttpMaxRequests = 36,
                 okHttpMaxRequestsPerHost = 12
             )
         }
@@ -950,6 +1286,34 @@ internal object HydraxPure {
             is DetectionResult.Corrected -> r.correction
             else -> null
         }
+    }
+
+    /**
+     * Non-blocking inspection of already-buffered bytes in [seg0]: returns the end offset of
+     * `[ftyp + ... + moov]` when a faststart `moov` box fits within [maxPrefixBytes] (default 512 KiB).
+     * Pinning this small prefix lets ExoPlayer resume/reload at 0ms even after seg0 is evicted from LRU.
+     */
+    fun findMoovPrefixEnd(seg0: ProgressiveSegment, maxPrefixBytes: Int = 512 * 1024): Int? {
+        val avail = seg0.availableBytes
+        if (avail < 32 || !seg0.isBufferAllocated) return null
+        val data = seg0.data
+        if (!boxTypeEquals(data, 4, "ftyp")) return null
+        val ftypSize = readUInt32BE(data, 0)
+        if (ftypSize < 8L || ftypSize > avail.toLong()) return null
+
+        var offset = ftypSize.toInt()
+        while (offset + 8 <= avail && offset < maxPrefixBytes) {
+            val boxSize = readUInt32BE(data, offset)
+            if (boxSize < 8L || boxSize > maxPrefixBytes.toLong()) return null
+            val nextEnd = offset.toLong() + boxSize
+            if (nextEnd > maxPrefixBytes.toLong() || nextEnd > avail.toLong()) return null
+            if (boxTypeEquals(data, offset + 4, "moov")) {
+                return nextEnd.toInt()
+            }
+            if (boxTypeEquals(data, offset + 4, "mdat")) return null
+            offset = nextEnd.toInt()
+        }
+        return null
     }
 
     internal fun findEarliestChunkOffsetInMoov(seg0: ByteArray, moovStartOffset: Int, moovEndOffset: Int): Long? {
@@ -1278,15 +1642,46 @@ object HydraxExtractor {
             }
         }
 
-        // Pre-warm only segment 0 (TLS handshake + moov header) of the highest-quality link.
+        // Pre-warm segment 0 (TLS handshake + moov header) + pre-resolve backup mirror DNS (0 HTTP traffic).
         validSources.firstOrNull()?.let { best ->
-            HydraxInterceptor.warmUp(
-                "https://${best.sub}.$primaryDomain", md5Id, best.res_id!!, best.size!!
-            )
+            val primaryBase = "https://${best.sub}.$primaryDomain"
+            HydraxInterceptor.warmUp(primaryBase, md5Id, best.res_id!!, best.size!!)
+            if (validDomains.size > 1) {
+                HydraxInterceptor.preResolveHosts(validDomains.drop(1).take(3).map { d -> "${best.sub}.$d" })
+            }
         }
 
         hyLogD(TAG) { "getLinks: trả về ${links.size} link cho videoId=$videoId" }
         return links
+    }
+
+    /**
+     * Background next-episode pre-warm (called at >=85% progress of current episode):
+     * caches decrypted MP4 metadata, registers mirror pools, pre-resolves DNS, and warms seg0 (moov).
+     */
+    suspend fun prewarmStream(streamUrl: String, referer: String, warmSegment0: Boolean = true) {
+        if (MemoryPressureGuard.currentLevel() != MemoryPressureGuard.PressureLevel.NORMAL) return
+        val videoId = HydraxPure.extractVideoId(streamUrl) ?: return
+        val mp4 = fetchMp4Metadata(videoId, referer, fallbackEmbedUrl = streamUrl) ?: return
+        val md5Id = mp4.md5_id ?: return
+        val validDomains = mp4.domains?.filterNotNull().orEmpty()
+            .map { HydraxPure.normalizeBaseDomain(it) }
+            .filter { it.isNotBlank() }
+            .distinct()
+        if (validDomains.isEmpty()) return
+        val primaryDomain = validDomains.first()
+        val best = mp4.sources?.filterNotNull().orEmpty()
+            .filter { !it.sub.isNullOrBlank() && it.size != null && it.size > 0L && it.res_id != null }
+            .maxByOrNull { parseQuality(it.label) } ?: return
+        val primaryBase = "https://${best.sub}.$primaryDomain"
+        val allBaseUrls = validDomains.map { d -> "https://${best.sub}.$d" }
+        HydraxInterceptor.registerDomainPool(primaryBase, md5Id, best.res_id!!, best.size!!, allBaseUrls)
+        if (warmSegment0) {
+            HydraxInterceptor.warmUp(primaryBase, md5Id, best.res_id, best.size, cancelActiveEpisode = false)
+        }
+        if (validDomains.size > 1) {
+            HydraxInterceptor.preResolveHosts(validDomains.drop(1).take(2).map { d -> "${best.sub}.$d" })
+        }
     }
 
     private fun parseQuality(label: String?): Int =
@@ -1315,6 +1710,8 @@ object HydraxInterceptor : Interceptor {
     private const val FRAGMENT_SIZE = HydraxPure.FRAGMENT_SIZE
     private const val MAX_CORRECTION_CACHE = 64
     private const val MAX_DOMAIN_POOL_CACHE = 64
+
+    @Volatile internal var lastActiveAtMs: Long = 0L
     private const val INITIAL_URGENT_CHUNK_BYTES = 8 * 1024
     private const val INITIAL_URGENT_THRESHOLD = 64 * 1024
     private const val STREAM_READ_BUF_BYTES = 32 * 1024
@@ -1378,6 +1775,12 @@ object HydraxInterceptor : Interceptor {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CorrectionBox>?): Boolean =
             size > MAX_CORRECTION_CACHE
     }
+    // Pins small faststart [ftyp+...+moov] header prefixes (<= 512 KiB, max 2 videos = <= 1 MiB)
+    // so resume/reload/seek-to-0 reads the seek index in 0ms even after seg0 is evicted from LRU.
+    private val moovPrefixCache = object : LinkedHashMap<String, ByteArray>(4, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ByteArray>?): Boolean =
+            size > 2
+    }
     private val correctionLocks = ConcurrentHashMap<String, Any>()
 
     private fun videoKey(baseUrl: String, md5Id: Int, resId: Int, size: Long): String =
@@ -1387,6 +1790,16 @@ object HydraxInterceptor : Interceptor {
 
     private fun correctionGet(key: String): CorrectionBox? = synchronized(totalSizeCorrectionCache) {
         totalSizeCorrectionCache[key]
+    }
+
+    private fun moovPrefixGet(vKey: String): ByteArray? = synchronized(moovPrefixCache) {
+        moovPrefixCache[vKey]
+    }
+
+    private fun moovPrefixPut(vKey: String, prefix: ByteArray) {
+        synchronized(moovPrefixCache) {
+            moovPrefixCache[vKey] = prefix
+        }
     }
 
     private fun correctionFor(
@@ -1407,22 +1820,36 @@ object HydraxInterceptor : Interceptor {
                 val seg0 = getOrStartSegment(
                     baseUrl, md5Id, resId, size, index = 0,
                     prefetchAhead = if (isWarmUp) 0 else 1,
-                    inline = false
+                    inline = false,
+                    attachReader = true
                 ) ?: return@synchronized null
 
-                when (val result = HydraxPure.detectCorrectTotalSize(size, seg0) { msg -> hyLogW(TAG) { msg } }) {
-                    is HydraxPure.DetectionResult.Corrected -> {
-                        cacheCorrection(key, result.correction)
-                        result.correction
+                try {
+                    val detected = HydraxPure.detectCorrectTotalSize(size, seg0) { msg -> hyLogW(TAG) { msg } }
+                    // Pin faststart moov prefix if already buffered within <= 512 KiB.
+                    if (moovPrefixGet(key) == null) {
+                        HydraxPure.findMoovPrefixEnd(seg0)?.let { moovEnd ->
+                            if (seg0.availableBytes >= moovEnd) {
+                                moovPrefixPut(key, seg0.data.copyOfRange(0, moovEnd))
+                            }
+                        }
                     }
-                    HydraxPure.DetectionResult.NoCorrection -> {
-                        cacheCorrection(key, null)
-                        null
+                    when (detected) {
+                        is HydraxPure.DetectionResult.Corrected -> {
+                            cacheCorrection(key, detected.correction)
+                            detected.correction
+                        }
+                        HydraxPure.DetectionResult.NoCorrection -> {
+                            cacheCorrection(key, null)
+                            null
+                        }
+                        HydraxPure.DetectionResult.Incomplete -> {
+                            // Transient network error: do not cache so next request retries cleanly.
+                            null
+                        }
                     }
-                    HydraxPure.DetectionResult.Incomplete -> {
-                        // Transient network error: do not cache so next request retries cleanly.
-                        null
-                    }
+                } finally {
+                    seg0.detachReader()
                 }
             }
         } finally {
@@ -1436,9 +1863,18 @@ object HydraxInterceptor : Interceptor {
         }
     }
 
-    // ===================== Segment cache / progressive streaming / priority prefetch =====================
+    // ===================== Segment cache / zero-alloc pool / priority prefetch =====================
 
-    private val segmentCache = ByteLruCache(segmentCacheMaxBytes)
+    private val fragmentPool = FragmentBufferPool(
+        fragmentSize = FRAGMENT_SIZE.toInt(),
+        maxSpareBuffers = memoryProfile.poolMaxSpareBuffers
+    )
+    // Keep cache + spare pool strictly inside memoryProfile.cacheMaxBytes (32-bit TV safe).
+    private val effectiveCacheBytes: Long = maxOf(
+        FRAGMENT_SIZE * 4L,
+        segmentCacheMaxBytes - memoryProfile.poolMaxSpareBuffers.toLong() * FRAGMENT_SIZE
+    )
+    private val segmentCache = PooledByteLruCache(effectiveCacheBytes)
     private val inflight = ConcurrentHashMap<String, ProgressiveSegment>()
 
     // Tracks active playback focus so stale prefetches from before a seek are cancelled immediately.
@@ -1482,7 +1918,7 @@ object HydraxInterceptor : Interceptor {
         )
     }
 
-    /** Releases cached HY segments (e.g. when FE playback starts) to avoid double-caching on 32-bit TVs. */
+    /** Releases cached HY segments & spare 2 MiB pool (e.g. when FE starts) to stay TV-RAM safe. */
     fun clearCache() {
         for ((k, seg) in inflight) {
             if (seg.activeReaderCount <= 0) {
@@ -1491,14 +1927,41 @@ object HydraxInterceptor : Interceptor {
                 inflight.remove(k, seg)
             }
         }
-        segmentCache.evictNotMatchingPrefix("\u0000")
+        segmentCache.clear()
+        fragmentPool.clear()
+        synchronized(moovPrefixCache) { moovPrefixCache.clear() }
     }
 
-    /** Pre-warms TLS + segment 0 (moov header) without prefetching seg 1 to avoid wasted bandwidth. */
-    fun warmUp(baseUrl: String, md5Id: Int, resId: Int, size: Long) {
+    /** Pre-warms TLS + segment 0 (moov header) at high priority. */
+    fun warmUp(
+        baseUrl: String,
+        md5Id: Int,
+        resId: Int,
+        size: Long,
+        cancelActiveEpisode: Boolean = true
+    ) {
+        val vKey = videoKey(baseUrl, md5Id, resId, size)
+        if (cancelActiveEpisode && activeVideoKey != null && activeVideoKey != vKey) {
+            cancelStalePrefetches(vKey, 0, 1)
+        }
         try {
-            fetchExecutor.execute(PrioritizedTask(priority = 50, seq = taskSeq.incrementAndGet()) {
+            val prio = if (cancelActiveEpisode) 15 else 40
+            fetchExecutor.execute(PrioritizedTask(priority = prio, seq = taskSeq.incrementAndGet()) {
                 runCatching { correctionFor(baseUrl, md5Id, resId, size, isWarmUp = true) }
+            })
+        } catch (_: Exception) {
+            // Best effort
+        }
+    }
+
+    /** Asynchronously warms OS DNS cache for backup mirrors (0 HTTP bytes, 0ms failover DNS). */
+    fun preResolveHosts(hosts: List<String>) {
+        if (hosts.isEmpty()) return
+        try {
+            fetchExecutor.execute(PrioritizedTask(priority = 60, seq = taskSeq.incrementAndGet()) {
+                for (host in hosts) {
+                    runCatching { InetAddress.getAllByName(host) }
+                }
             })
         } catch (_: Exception) {
             // Best effort
@@ -1545,8 +2008,8 @@ object HydraxInterceptor : Interceptor {
             }
         }
 
-        val seg = segmentCache.get(key)?.let {
-            ProgressiveSegment.completed(it).also { s -> if (attachReader) s.attachReader() }
+        val seg = segmentCache.getRetained(key)?.let { retainedBuf ->
+            ProgressiveSegment.completedRetained(retainedBuf)
         } ?: run {
             startDownloadIfAbsent(
                 baseUrl, md5Id, resId, serverTotalSize, index, vKey, key, expectedLen,
@@ -1607,8 +2070,21 @@ object HydraxInterceptor : Interceptor {
         urgentNextPrefetch: Boolean = false
     ) {
         if (serverTotalSize <= 0L) return
+        val effectiveAhead = when (MemoryPressureGuard.currentLevel()) {
+            MemoryPressureGuard.PressureLevel.NORMAL -> ahead
+            MemoryPressureGuard.PressureLevel.ELEVATED -> {
+                fragmentPool.clear()
+                minOf(ahead, memoryProfile.prefetchMin)
+            }
+            MemoryPressureGuard.PressureLevel.CRITICAL -> {
+                fragmentPool.clear()
+                segmentCache.trimToMaxBytes(effectiveCacheBytes / 2L)
+                0
+            }
+        }
+        if (effectiveAhead <= 0) return
         val last = ((serverTotalSize - 1L) / FRAGMENT_SIZE).toInt()
-        for (offset in 1..ahead) {
+        for (offset in 1..effectiveAhead) {
             val targetIdx = currentIndex + offset
             if (targetIdx > last) break
             val k = segKey(vKey, targetIdx)
@@ -1619,7 +2095,8 @@ object HydraxInterceptor : Interceptor {
             val useUrgentPool = urgentNextPrefetch && offset == 1
             startDownloadIfAbsent(
                 baseUrl, md5Id, resId, serverTotalSize, targetIdx, vKey, k, expectedLen,
-                priority = prio, inline = false, isPrefetch = true, useUrgentPool = useUrgentPool
+                priority = prio, inline = false, isPrefetch = true,
+                useUrgentPool = useUrgentPool, prefetchOffset = offset
             )
         }
     }
@@ -1637,68 +2114,82 @@ object HydraxInterceptor : Interceptor {
         inline: Boolean,
         isPrefetch: Boolean = false,
         attachReader: Boolean = false,
-        useUrgentPool: Boolean = false
+        useUrgentPool: Boolean = false,
+        prefetchOffset: Int = 0
     ): ProgressiveSegment {
-        inflight[key]?.let { existing ->
-            if (!existing.isFailed) {
-                if (attachReader) existing.attachReader()
-                if (!isPrefetch) existing.promoteToUrgent()
-                return existing
+        while (true) {
+            val existing = inflight[key]
+            if (existing != null) {
+                if (!existing.isFailed && (!attachReader || existing.attachReader())) {
+                    if (!isPrefetch) existing.promoteToUrgent()
+                    return existing
+                }
+                inflight.remove(key, existing)
+                // If existing just finished and moved into cache, serve the cached buffer immediately.
+                if (attachReader) {
+                    segmentCache.getRetained(key)?.let { return ProgressiveSegment.completedRetained(it) }
+                }
             }
-            inflight.remove(key, existing)
-        }
-        val newSeg = ProgressiveSegment(expectedLen, isPrefetch = isPrefetch)
-        if (attachReader) newSeg.attachReader()
-        val prev = inflight.putIfAbsent(key, newSeg)
-        if (prev != null) {
-            if (attachReader) {
-                newSeg.detachReader()
-                prev.attachReader()
+            val newSeg = ProgressiveSegment(expectedLen, isPrefetch = isPrefetch, bufferPool = fragmentPool)
+            if (attachReader) newSeg.attachReader()
+            val prev = inflight.putIfAbsent(key, newSeg)
+            if (prev != null) {
+                if (attachReader) newSeg.detachReader()
+                newSeg.finishLoader()
+                if (!prev.isFailed && (!attachReader || prev.attachReader())) {
+                    if (!isPrefetch) prev.promoteToUrgent()
+                    return prev
+                }
+                inflight.remove(key, prev)
+                continue
             }
-            if (!isPrefetch) prev.promoteToUrgent()
-            return prev
-        }
 
-        val action: () -> Unit = {
-            try {
-                if (newSeg.isFailed || (newSeg.cancelled && newSeg.activeReaderCount <= 0)) {
-                    newSeg.markFailed()
-                } else {
-                    // Re-check cache after winning putIfAbsent (closes handoff race window).
-                    val cached = segmentCache.get(key)
-                    if (cached != null) {
-                        newSeg.publishCompleted(cached)
-                    } else if (isPrefetch && !newSeg.isUrgent && isStalePrefetch(vKey, index)) {
-                        // User already seeked away or switched videos; skip network call entirely.
+            val action: () -> Unit = {
+                try {
+                    if (newSeg.isFailed || (newSeg.cancelled && newSeg.activeReaderCount <= 0)) {
                         newSeg.markFailed()
                     } else {
-                        downloadSegmentProgressive(baseUrl, md5Id, resId, serverTotalSize, index, vKey, key, newSeg)
+                        // Re-check cache after winning putIfAbsent (closes handoff race window).
+                        val cached = segmentCache.getRetained(key)
+                        if (cached != null) {
+                            newSeg.publishCompletedBuffer(cached)
+                        } else if (isPrefetch && !newSeg.isUrgent && isStalePrefetch(vKey, index)) {
+                            // User already seeked away or switched videos; skip network call entirely.
+                            newSeg.markFailed()
+                        } else {
+                            downloadSegmentProgressive(
+                                baseUrl, md5Id, resId, serverTotalSize, index, vKey, key, newSeg, prefetchOffset
+                            )
+                        }
                     }
+                } finally {
+                    inflight.remove(key, newSeg)
+                    newSeg.finishLoader()
                 }
-            } finally {
-                inflight.remove(key, newSeg)
             }
-        }
 
-        if (inline) {
-            action()
-        } else if (!isPrefetch || useUrgentPool) {
-            // Foreground segment (and imminent boundary-crossing next segment) bypass prefetch queue.
-            try {
-                urgentExecutor.execute(action)
-            } catch (_: Exception) {
-                inflight.remove(key, newSeg)
-                newSeg.markFailed()
+            if (inline) {
+                action()
+            } else if (!isPrefetch || useUrgentPool) {
+                // Foreground segment (and imminent boundary-crossing next segment) bypass prefetch queue.
+                try {
+                    urgentExecutor.execute(action)
+                } catch (_: Exception) {
+                    inflight.remove(key, newSeg)
+                    newSeg.markFailed()
+                    newSeg.finishLoader()
+                }
+            } else {
+                try {
+                    fetchExecutor.execute(PrioritizedTask(priority, taskSeq.incrementAndGet(), action))
+                } catch (_: Exception) {
+                    inflight.remove(key, newSeg)
+                    newSeg.markFailed()
+                    newSeg.finishLoader()
+                }
             }
-        } else {
-            try {
-                fetchExecutor.execute(PrioritizedTask(priority, taskSeq.incrementAndGet(), action))
-            } catch (_: Exception) {
-                inflight.remove(key, newSeg)
-                newSeg.markFailed()
-            }
+            return newSeg
         }
-        return newSeg
     }
 
     private fun isStalePrefetch(vKey: String, targetIdx: Int): Boolean {
@@ -1717,12 +2208,20 @@ object HydraxInterceptor : Interceptor {
         index: Int,
         vKey: String,
         key: String,
-        target: ProgressiveSegment
+        target: ProgressiveSegment,
+        prefetchOffset: Int = 0
     ) {
         val expectedLen = target.expectedLen
         val path = "/mp4/$md5Id/$resId/$serverTotalSize/$FRAGMENT_SIZE/$index"
         val token = HydraxCrypto.segmentToken(path, serverTotalSize)
-        val candidates = candidateBaseUrlsFor(baseUrl, md5Id, resId, serverTotalSize)
+        val ordered = candidateBaseUrlsFor(baseUrl, md5Id, resId, serverTotalSize)
+        // Multi-mirror striping for parallel background prefetches across healthy fast mirrors.
+        val candidates = if (target.isPrefetch && !target.isUrgent && ordered.size > 1 && prefetchOffset > 0) {
+            val preferred = hostHealth.pickPrefetchMirror(ordered, prefetchOffset)
+            if (preferred == ordered.first()) ordered else listOf(preferred) + ordered.filter { it != preferred }
+        } else {
+            ordered
+        }
 
         var startAttempt = 0
         // Speculative hedged failover on urgent segments with multiple mirrors:
@@ -1769,13 +2268,14 @@ object HydraxInterceptor : Interceptor {
             val candidateBase = candidates[attempt % candidates.size]
             val segUrl = "$candidateBase/sora/$serverTotalSize/$token"
             val startedMs = System.currentTimeMillis()
-            val outcome = streamSegmentOnce(segUrl, index, expectedLen, target)
+            val canFailover = !target.isPrefetch && (attempt + 1 < maxAttempts)
+            val outcome = streamSegmentOnce(segUrl, index, expectedLen, target, allowTrickleAbort = canFailover)
             val elapsedMs = System.currentTimeMillis() - startedMs
             if (outcome == StreamOutcome.OK && target.markComplete()) {
                 hostHealth.recordSuccess(candidateBase, expectedLen.toLong(), elapsedMs)
                 adaptivePrefetch.recordTransfer(expectedLen.toLong(), elapsedMs)
                 // Insert into cache before inflight.remove() so concurrent callers never double-download.
-                segmentCache.put(key, target.data)
+                target.retainBufferForCache()?.let { segmentCache.putRetained(key, it) }
                 return
             }
             hostHealth.recordFailure(candidateBase)
@@ -1850,7 +2350,8 @@ object HydraxInterceptor : Interceptor {
                                 target = target,
                                 claimLock = winnerClaimed,
                                 isSecondary = true,
-                                cancelPeer = { target.activeCall?.cancel() }
+                                cancelPeer = { target.activeCall?.cancel() },
+                                allowTrickleAbort = true
                             )
                             hedgeElapsedRef.set(System.currentTimeMillis() - hStart)
                             hedgeOutcome.set(res)
@@ -1875,7 +2376,8 @@ object HydraxInterceptor : Interceptor {
             target = target,
             claimLock = winnerClaimed,
             isSecondary = false,
-            cancelPeer = { target.secondaryCall?.cancel() }
+            cancelPeer = { target.secondaryCall?.cancel() },
+            allowTrickleAbort = true
         )
         val pElapsed = System.currentTimeMillis() - pStart
         timerFuture?.cancel(false)
@@ -1883,7 +2385,7 @@ object HydraxInterceptor : Interceptor {
         if (pOutcome == StreamOutcome.OK && target.markComplete()) {
             hostHealth.recordSuccess(primaryBase, expectedLen.toLong(), pElapsed)
             adaptivePrefetch.recordTransfer(expectedLen.toLong(), pElapsed)
-            segmentCache.put(key, target.data)
+            target.retainBufferForCache()?.let { segmentCache.putRetained(key, it) }
             return HedgeAttemptResult.COMPLETED
         }
 
@@ -1900,7 +2402,7 @@ object HydraxInterceptor : Interceptor {
                 val hElapsed = hedgeElapsedRef.get().coerceAtLeast(1L)
                 hostHealth.recordSuccess(backupBase, expectedLen.toLong(), hElapsed)
                 adaptivePrefetch.recordTransfer(expectedLen.toLong(), hElapsed)
-                segmentCache.put(key, target.data)
+                target.retainBufferForCache()?.let { segmentCache.putRetained(key, it) }
                 if (pOutcome != StreamOutcome.LOST_HEDGE) {
                     hostHealth.recordFailure(primaryBase)
                 }
@@ -1936,7 +2438,8 @@ object HydraxInterceptor : Interceptor {
         target: ProgressiveSegment,
         claimLock: AtomicBoolean? = null,
         isSecondary: Boolean = false,
-        cancelPeer: (() -> Unit)? = null
+        cancelPeer: (() -> Unit)? = null,
+        allowTrickleAbort: Boolean = false
     ): StreamOutcome {
         var wonClaim = (claimLock == null)
         return try {
@@ -1970,6 +2473,8 @@ object HydraxInterceptor : Interceptor {
                         return StreamOutcome.RETRYABLE_ERROR
                     }
                     val input = body.byteStream()
+                    val streamStartMs = System.currentTimeMillis()
+                    var bytesReadThisAttempt = 0L
                     var totalRead = 0
                     var lastPublished = target.availableBytes
                     var scratchBuf: ByteArray? = null
@@ -1987,6 +2492,7 @@ object HydraxInterceptor : Interceptor {
                         val dst = target.data
                         System.arraycopy(firstChunk, 0, dst, 0, firstN)
                         totalRead = firstN
+                        bytesReadThisAttempt = firstN.toLong()
                         target.advancePublished(totalRead)
                         lastPublished = totalRead
                     }
@@ -2011,10 +2517,18 @@ object HydraxInterceptor : Interceptor {
                             val n = input.read(targetData, totalRead, maxChunk)
                             if (n == -1) break
                             totalRead += n
+                            bytesReadThisAttempt += n
                             // Publish immediately during urgent TTFB phase; coalesce to 32 KiB chunks after.
                             if (isUrgentStart || totalRead - lastPublished >= STREAM_READ_BUF_BYTES || totalRead == expectedLen) {
                                 target.advancePublished(totalRead)
                                 lastPublished = totalRead
+                            }
+                            if (allowTrickleAbort && !target.isPrefetch &&
+                                isTrickleStalled(System.currentTimeMillis() - streamStartMs, bytesReadThisAttempt, totalRead, expectedLen)
+                            ) {
+                                hyLogW(TAG) { "streamSegment: segIndex=$index bị bóp băng thông (<96 KB/s), cắt chuyển mirror khác" }
+                                call.cancel()
+                                return StreamOutcome.RETRYABLE_ERROR
                             }
                         } else {
                             // Retry overlap path: read into scratch buffer so already-published bytes stay immutable.
@@ -2022,6 +2536,7 @@ object HydraxInterceptor : Interceptor {
                             val n = input.read(buf, 0, minOf(buf.size, avail - totalRead))
                             if (n == -1) break
                             totalRead += n
+                            bytesReadThisAttempt += n
                         }
                     }
                     if (totalRead > lastPublished) {
@@ -2074,6 +2589,7 @@ object HydraxInterceptor : Interceptor {
         }
 
         // Mutually evict FE HLS cache when HY playback is active (32-bit TV RAM discipline).
+        lastActiveAtMs = System.currentTimeMillis()
         FeHlsEngine.clearCache()
 
         val correction = correctionFor(baseUrl, md5Id, resId, size)
@@ -2239,6 +2755,28 @@ object HydraxInterceptor : Interceptor {
             val segIndex = (serverPos / FRAGMENT_SIZE).toInt()
             val segStart = segIndex.toLong() * FRAGMENT_SIZE
             val posInSeg = (serverPos - segStart).toInt()
+
+            // Fast 0ms path for pinned faststart [ftyp+...+moov] header reads (resume/reload/seek-to-0).
+            if (activeSeg == null && segIndex == 0) {
+                val vKey = videoKey(baseUrl, md5Id, resId, serverTotalSize)
+                val pinned = moovPrefixGet(vKey)
+                if (pinned != null && posInSeg < pinned.size) {
+                    val limit = if (insertAt != null && currentPos < insertAt) {
+                        minOf(pinned.size, (insertAt - segStart).toInt())
+                    } else {
+                        pinned.size
+                    }
+                    if (posInSeg < limit) {
+                        val remainingInRange = endByteInclusive - currentPos + 1L
+                        val toWrite = minOf(byteCount, remainingInRange, (limit - posInSeg).toLong()).toInt()
+                        if (toWrite > 0) {
+                            sink.write(pinned, posInSeg, toWrite)
+                            currentPos += toWrite
+                            return toWrite.toLong()
+                        }
+                    }
+                }
+            }
 
             var seg = activeSeg
             if (seg == null || segIndex != activeSegIndex || posInSeg != activeSegOffset || activeSegOffset >= activeSegLimit) {

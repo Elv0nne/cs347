@@ -4,7 +4,7 @@
 // build lại project. Hãy đối chiếu với repo mẫu (ví dụ CloudstreamExtensions) và điều
 // chỉnh version/dependency nếu cần.
 
-version = 20 // Comprehensive HY optimization (hedged urgent failover, throughput-normalized mirror ranking, lock-free streaming, free-box/giant-moov MP4 fixes) + FE HLS engine & homepage fixes
+version = 22 // Uncapped extreme streaming: MemoryPressureGuard, 85% next-ep auto-preload, 0ms non-blocking FE start + single-flight .m3u8 + all-variant cache, DNS pre-resolve, mid-stream trickle abort
 
 cloudstream {
     // Mô tả hiển thị trong app CloudStream

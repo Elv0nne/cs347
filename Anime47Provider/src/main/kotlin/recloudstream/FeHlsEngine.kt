@@ -18,15 +18,21 @@ import okio.Timeout
 import okio.buffer
 import java.io.IOException
 import java.io.InterruptedIOException
+import java.net.InetAddress
 import java.net.URI
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.PriorityBlockingQueue
+import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.ThreadFactory
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 private inline fun feLogD(tag: String, message: () -> String) {
     if (Log.isLoggable(tag, Log.DEBUG)) Log.d(tag, message())
@@ -64,19 +70,19 @@ internal object FeHlsPure {
 
     /**
      * Scales FE HLS cache, per-segment cache cap, prefetch depth, and thread pools to JVM heap
-     * & CPU cores. Keeps 32-bit 1-2 GB Android TV 12 boxes safe even when FE segments reach 6-9 MiB.
+     * & CPU cores. Paired with [MemoryPressureGuard] for aggressive smoothness + OOM immunity.
      */
     internal fun computeFeMemoryProfile(heapMb: Long, cpuCores: Int): FeMemoryProfile {
         val safeCores = maxOf(1, cpuCores)
         val midThreads = minOf(3, maxOf(2, safeCores / 2))
-        val highThreads = minOf(4, maxOf(2, safeCores / 2))
+        val highThreads = minOf(4, maxOf(3, safeCores / 2))
         return when {
             heapMb <= 192L -> FeMemoryProfile(
-                cacheMaxBytes = 12L * 1024 * 1024,
+                cacheMaxBytes = 14L * 1024 * 1024,
                 maxCacheableSegBytes = 5 * 1024 * 1024,
                 prefetchMin = 1,
-                prefetchDefault = 1,
-                prefetchMax = 2,
+                prefetchDefault = 2,
+                prefetchMax = 3,
                 prefetchThreads = 2,
                 urgentMaxThreads = 4,
                 okHttpMaxIdleConns = 8,
@@ -84,39 +90,39 @@ internal object FeHlsPure {
                 okHttpMaxRequestsPerHost = 6
             )
             heapMb <= 288L -> FeMemoryProfile(
-                cacheMaxBytes = 18L * 1024 * 1024,
+                cacheMaxBytes = 24L * 1024 * 1024,
                 maxCacheableSegBytes = 6 * 1024 * 1024,
-                prefetchMin = 1,
-                prefetchDefault = 2,
-                prefetchMax = 3,
-                prefetchThreads = 2,
-                urgentMaxThreads = 4,
-                okHttpMaxIdleConns = 10,
-                okHttpMaxRequests = 20,
-                okHttpMaxRequestsPerHost = 8
-            )
-            heapMb <= 512L -> FeMemoryProfile(
-                cacheMaxBytes = 28L * 1024 * 1024,
-                maxCacheableSegBytes = 8 * 1024 * 1024,
                 prefetchMin = 2,
                 prefetchDefault = 2,
                 prefetchMax = 4,
-                prefetchThreads = midThreads,
-                urgentMaxThreads = 6,
+                prefetchThreads = 3,
+                urgentMaxThreads = 4,
                 okHttpMaxIdleConns = 12,
                 okHttpMaxRequests = 24,
-                okHttpMaxRequestsPerHost = 10
+                okHttpMaxRequestsPerHost = 8
             )
-            else -> FeMemoryProfile(
-                cacheMaxBytes = 44L * 1024 * 1024,
-                maxCacheableSegBytes = 10 * 1024 * 1024,
+            heapMb <= 512L -> FeMemoryProfile(
+                cacheMaxBytes = 36L * 1024 * 1024,
+                maxCacheableSegBytes = 8 * 1024 * 1024,
                 prefetchMin = 2,
                 prefetchDefault = 3,
                 prefetchMax = 5,
+                prefetchThreads = midThreads,
+                urgentMaxThreads = 6,
+                okHttpMaxIdleConns = 14,
+                okHttpMaxRequests = 28,
+                okHttpMaxRequestsPerHost = 10
+            )
+            else -> FeMemoryProfile(
+                cacheMaxBytes = 56L * 1024 * 1024,
+                maxCacheableSegBytes = 10 * 1024 * 1024,
+                prefetchMin = 3,
+                prefetchDefault = 4,
+                prefetchMax = 6,
                 prefetchThreads = highThreads,
                 urgentMaxThreads = 6,
                 okHttpMaxIdleConns = 16,
-                okHttpMaxRequests = 32,
+                okHttpMaxRequests = 36,
                 okHttpMaxRequestsPerHost = 12
             )
         }
@@ -234,6 +240,7 @@ internal class FeProgressiveSegment private constructor(
     @Volatile internal var isUrgent: Boolean = !isPrefetch
     @Volatile internal var cancelled: Boolean = false
     @Volatile internal var activeCall: Call? = null
+    @Volatile internal var secondaryCall: Call? = null
     private val readers = AtomicInteger(0)
     private val waiters = AtomicInteger(0)
 
@@ -271,10 +278,11 @@ internal class FeProgressiveSegment private constructor(
         isPrefetch = false
     }
 
-    /** Marks this segment cancelled and aborts any active HTTP call (race-free even before call starts). */
+    /** Marks this segment cancelled and aborts any active primary/hedged HTTP calls (race-free). */
     fun cancel() {
         cancelled = true
         activeCall?.cancel()
+        secondaryCall?.cancel()
     }
 
     /** Allocates the exact stripped MPEG-TS buffer and wakes any reader awaiting response headers. */
@@ -307,6 +315,7 @@ internal class FeProgressiveSegment private constructor(
             headerReady = true
             complete = true
             activeCall = null
+            secondaryCall = null
             lock.notifyAll()
             return true
         }
@@ -330,6 +339,7 @@ internal class FeProgressiveSegment private constructor(
             if (failed || passThrough || _expectedLen <= 0 || publishedLen != _expectedLen) return false
             complete = true
             activeCall = null
+            secondaryCall = null
             lock.notifyAll()
             return true
         }
@@ -341,6 +351,7 @@ internal class FeProgressiveSegment private constructor(
             passThrough = true
             failed = true
             activeCall = null
+            secondaryCall = null
             lock.notifyAll()
         }
     }
@@ -350,6 +361,7 @@ internal class FeProgressiveSegment private constructor(
             if (complete) return
             failed = true
             activeCall = null
+            secondaryCall = null
             lock.notifyAll()
         }
     }
@@ -417,9 +429,10 @@ internal class FeProgressiveSegment private constructor(
 internal object FeHlsEngine {
 
     private const val TAG = "FeHlsEngine"
-    private const val PLAYLIST_CACHE_TTL_MS = 45_000L
-    private const val MAX_PLAYLIST_CACHE = 8
-    private const val MAX_PLAYLIST_INDEX = 4
+    private const val VOD_PLAYLIST_TTL_MS = 240_000L
+    private const val LIVE_PLAYLIST_TTL_MS = 30_000L
+    private const val MAX_PLAYLIST_CACHE = 16
+    private const val MAX_PLAYLIST_INDEX = 8
     private const val MAX_PLAYLIST_BYTES = 512 * 1024
     private const val TS_PACKET_SIZE = 188
     private const val TS_SYNC_PEEK_BYTES = 65536L
@@ -440,8 +453,8 @@ internal object FeHlsEngine {
 
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(5, TimeUnit.SECONDS)
-            .readTimeout(10, TimeUnit.SECONDS)
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
             .writeTimeout(10, TimeUnit.SECONDS)
             .connectionPool(ConnectionPool(profile.okHttpMaxIdleConns, 5, TimeUnit.MINUTES))
             .dispatcher(Dispatcher().apply {
@@ -453,6 +466,27 @@ internal object FeHlsEngine {
             .build()
     }
 
+    // Separate lazy client with an independent ConnectionPool so hedged retries on stalled urgent
+    // segments open a fresh TCP/TLS socket instead of multiplexing onto a head-of-line stalled H2 socket.
+    private val hedgeHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
+            .writeTimeout(10, TimeUnit.SECONDS)
+            .connectionPool(ConnectionPool(4, 2, TimeUnit.MINUTES))
+            .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
+            .retryOnConnectionFailure(true)
+            .build()
+    }
+
+    private val hedgeScheduler: ScheduledExecutorService by lazy {
+        Executors.newSingleThreadScheduledExecutor(
+            ThreadFactory { r -> Thread(r, "fe-hls-hedge").apply { isDaemon = true } }
+        )
+    }
+
+    private val cdnHostHealth = HostHealthTracker()
+
     private val adaptivePrefetch = AdaptivePrefetchController(
         minAhead = profile.prefetchMin,
         defaultAhead = profile.prefetchDefault,
@@ -462,12 +496,18 @@ internal object FeHlsEngine {
     private val segmentCache = ByteLruCache(profile.cacheMaxBytes)
     private val inflight = ConcurrentHashMap<String, FeProgressiveSegment>()
 
-    // Short-TTL playlist cache (avoids duplicate RTT between loadSingleStream preflight & ExoPlayer).
+    // Short-TTL playlist cache + API-21-safe single-flight deduplication so ExoPlayer joins
+    // any background warm-up fetch instead of issuing duplicate .m3u8 HTTP requests.
     private data class CachedPlaylist(val atMs: Long, val text: String, val contentType: String?)
+    private class InflightPlaylist(
+        val latch: CountDownLatch = CountDownLatch(1),
+        @Volatile var result: CachedPlaylist? = null
+    )
     private val playlistCache = object : LinkedHashMap<String, CachedPlaylist>(16, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedPlaylist>?): Boolean =
             size > MAX_PLAYLIST_CACHE
     }
+    private val playlistInflight = ConcurrentHashMap<String, InflightPlaylist>()
 
     // Indexed media playlists (ordered segment URLs for lookahead prefetch & seek cancellation).
     private class PlaylistIndex(
@@ -481,6 +521,7 @@ internal object FeHlsEngine {
             size > MAX_PLAYLIST_INDEX
     }
 
+    @Volatile var lastActiveAtMs: Long = 0L
     @Volatile private var activePlaylistKey: String? = null
     @Volatile private var activeSegIndex: Int = -1
     private val taskSeq = AtomicLong(0L)
@@ -548,19 +589,33 @@ internal object FeHlsEngine {
         }
     }
 
+    private fun playlistTtlFor(text: String): Long =
+        if (text.contains("#EXT-X-ENDLIST") || text.contains("#EXT-X-STREAM-INF")) VOD_PLAYLIST_TTL_MS
+        else LIVE_PLAYLIST_TTL_MS
+
     fun getCachedPlaylistResponse(request: Request): Response? {
         val url = request.url.toString()
         val now = System.currentTimeMillis()
-        val entry = synchronized(playlistCache) {
-            val hit = playlistCache[url] ?: return null
-            if (now - hit.atMs >= PLAYLIST_CACHE_TTL_MS) {
+        var entry = synchronized(playlistCache) {
+            val hit = playlistCache[url]
+            if (hit != null && now - hit.atMs >= playlistTtlFor(hit.text)) {
                 playlistCache.remove(url)
-                return null
+                null
+            } else {
+                hit
             }
-            hit
         }
-        val mediaType = entry.contentType?.toMediaTypeOrNull() ?: MEDIA_TYPE_M3U8
-        val bytes = entry.text.toByteArray(Charsets.UTF_8)
+        // Single-flight join: if a background warm-up is already fetching this exact .m3u8, join it!
+        if (entry == null) {
+            val inflightFetch = playlistInflight[url]
+            if (inflightFetch != null) {
+                runCatching { inflightFetch.latch.await(6L, TimeUnit.SECONDS) }
+                entry = inflightFetch.result ?: synchronized(playlistCache) { playlistCache[url] }
+            }
+        }
+        val resolved = entry ?: return null
+        val mediaType = resolved.contentType?.toMediaTypeOrNull() ?: MEDIA_TYPE_M3U8
+        val bytes = resolved.text.toByteArray(Charsets.UTF_8)
         feLogD(TAG) { "playlistCache HIT (${bytes.size}B) url=$url" }
         return Response.Builder()
             .request(request)
@@ -574,8 +629,102 @@ internal object FeHlsEngine {
     }
 
     /**
+     * Asynchronously fetches, caches, and pre-warms an FE `.m3u8` URL in the background using
+     * single-flight deduplication — lets `loadLinks()` return in 0ms once host cookies are warm.
+     */
+    fun warmUpUrlAsync(
+        playlistUrl: String,
+        playlistHeaders: Map<String, String>,
+        warmSegments: Boolean = true
+    ) {
+        val now = System.currentTimeMillis()
+        val alreadyFresh = synchronized(playlistCache) {
+            playlistCache[playlistUrl]?.let { now - it.atMs < playlistTtlFor(it.text) } == true
+        }
+        if (alreadyFresh || playlistInflight.containsKey(playlistUrl)) return
+
+        val holder = InflightPlaylist()
+        if (playlistInflight.putIfAbsent(playlistUrl, holder) != null) return
+        val headersSnapshot = HashMap(playlistHeaders)
+        try {
+            prefetchExecutor.execute(PrioritizedTask(priority = 10, seq = taskSeq.incrementAndGet()) {
+                try {
+                    val fetched = fetchPlaylistSingleFlightBody(playlistUrl, headersSnapshot)
+                    if (fetched != null) {
+                        holder.result = fetched.first
+                        warmUpFromPlaylist(playlistUrl, fetched.first.text, fetched.second, warmSegments = warmSegments)
+                    }
+                } finally {
+                    holder.latch.countDown()
+                    playlistInflight.remove(playlistUrl, holder)
+                }
+            })
+        } catch (_: Exception) {
+            holder.latch.countDown()
+            playlistInflight.remove(playlistUrl, holder)
+        }
+    }
+
+    private fun fetchPlaylistSingleFlightBody(
+        url: String,
+        playlistHeaders: Map<String, String>
+    ): Pair<CachedPlaylist, Map<String, String>>? {
+        return runCatching {
+            val reqBuilder = Request.Builder().url(url)
+            playlistHeaders.forEach { (k, v) ->
+                if (!k.equals("authority", ignoreCase = true)) {
+                    reqBuilder.header(k, v)
+                }
+            }
+            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val ct = resp.header("Content-Type")
+                val declared = resp.body.contentLength()
+                if (declared > MAX_PLAYLIST_BYTES) return@use null
+                val setCookies = runCatching { resp.headers.values("Set-Cookie") }.getOrDefault(emptyList())
+                val bodyText = resp.body.string()
+                if (bodyText.length <= MAX_PLAYLIST_BYTES && bodyText.trimStart().startsWith("#EXTM3U")) {
+                    val entry = CachedPlaylist(System.currentTimeMillis(), bodyText, ct)
+                    cachePlaylist(url, bodyText, ct)
+                    val effectiveHeaders = if (setCookies.isNotEmpty()) {
+                        HashMap(playlistHeaders).apply {
+                            val freshCookie = setCookies.joinToString("; ") { it.substringBefore(";") }
+                            val prev = this["Cookie"]
+                            this["Cookie"] = if (prev.isNullOrBlank()) freshCookie else "$prev; $freshCookie"
+                        }
+                    } else {
+                        playlistHeaders
+                    }
+                    entry to effectiveHeaders
+                } else {
+                    null
+                }
+            }
+        }.getOrNull()
+    }
+
+    private fun preResolveCdnHosts(segments: List<String>) {
+        val uniqueHosts = LinkedHashSet<String>(4)
+        for (i in 0 until minOf(segments.size, 12)) {
+            val host = runCatching { URI(segments[i]).host }.getOrNull()
+            if (!host.isNullOrBlank()) uniqueHosts.add(host)
+        }
+        if (uniqueHosts.isEmpty()) return
+        try {
+            prefetchExecutor.execute(PrioritizedTask(priority = 55, seq = taskSeq.incrementAndGet()) {
+                for (h in uniqueHosts) {
+                    runCatching { InetAddress.getAllByName(h) }
+                }
+            })
+        } catch (_: Exception) {
+            // Best effort
+        }
+    }
+
+    /**
      * Registers a parsed media playlist so subsequent segment requests know exact segment order
-     * for lookahead prefetching and cancel-on-seek. Optionally pre-fetches segment 0 immediately.
+     * for lookahead prefetching and cancel-on-seek. Pre-resolves CDN shard DNS and optionally
+     * pre-fetches initial segments immediately.
      */
     fun registerMediaPlaylist(
         playlistUrl: String,
@@ -596,19 +745,24 @@ internal object FeHlsEngine {
             playlistIndices[playlistUrl] = index
         }
         feLogD(TAG) { "registerMediaPlaylist: indexed ${segments.size} segments for $playlistUrl" }
+        preResolveCdnHosts(segments)
 
-        if (warmFirstSegment) {
-            val firstUrl = segments[0]
-            if (FeHlsPure.isNonprofitCdnUrl(firstUrl)) {
-                val cKey = segCacheKey(playlistUrl, firstUrl)
+        if (warmFirstSegment && MemoryPressureGuard.currentLevel() != MemoryPressureGuard.PressureLevel.CRITICAL) {
+            // Warm up to 2 initial segments across distinct CDN shards in parallel
+            // so ExoPlayer's startup buffer fills immediately without cold TCP/TLS stalls.
+            val warmCount = minOf(segments.size, minOf(2, profile.prefetchDefault))
+            for (i in 0 until warmCount) {
+                val segUrl = segments[i]
+                if (!FeHlsPure.isNonprofitCdnUrl(segUrl)) continue
+                val cKey = segCacheKey(playlistUrl, segUrl)
                 if (!segmentCache.contains(cKey) && !inflight.containsKey(cKey)) {
                     startSegmentDownloadIfAbsent(
                         playlistKey = playlistUrl,
-                        segUrl = firstUrl,
-                        segIndex = 0,
+                        segUrl = segUrl,
+                        segIndex = i,
                         cacheKey = cKey,
                         headers = cdnHeaders,
-                        priority = 15,
+                        priority = 15 + i,
                         isPrefetch = true
                     )
                 }
@@ -619,42 +773,47 @@ internal object FeHlsEngine {
 
     /**
      * Pre-warms a playlist asynchronously right after `loadSingleStream()` preflight:
-     * - Media playlist -> indexes segments and starts prefetching segment 0.
-     * - Master playlist -> fetches & caches the primary variant media playlist, then warms segment 0.
+     * - Media playlist -> indexes segments and starts prefetching initial segments.
+     * - Master playlist -> fetches & caches ALL variant media playlists (0ms quality switch!),
+     *   and warms initial segments of the highest-bandwidth variant.
      */
-    fun warmUpFromPlaylist(playlistUrl: String, playlistText: String, playlistHeaders: Map<String, String>) {
+    fun warmUpFromPlaylist(
+        playlistUrl: String,
+        playlistText: String,
+        playlistHeaders: Map<String, String>,
+        warmSegments: Boolean = true
+    ) {
+        val headersSnapshot = HashMap(playlistHeaders)
         cachePlaylist(playlistUrl, playlistText, "application/vnd.apple.mpegurl")
-        val directSegments = registerMediaPlaylist(playlistUrl, playlistText, playlistHeaders, warmFirstSegment = true)
+        val directSegments = registerMediaPlaylist(playlistUrl, playlistText, headersSnapshot, warmFirstSegment = warmSegments)
         if (directSegments > 0) return
 
         val variants = FeHlsPure.parseMasterPlaylistVariants(playlistText, playlistUrl)
-        val topVariantUrl = variants.firstOrNull()?.second ?: return
-        try {
-            prefetchExecutor.execute(PrioritizedTask(priority = 30, seq = taskSeq.incrementAndGet()) {
-                runCatching {
-                    val reqBuilder = Request.Builder().url(topVariantUrl)
-                    playlistHeaders.forEach { (k, v) ->
-                        if (!k.equals("authority", ignoreCase = true)) {
-                            reqBuilder.header(k, v)
+        if (variants.isEmpty()) return
+        variants.take(4).forEachIndexed { idx, (_, variantUrl) ->
+            val isPrimaryVariant = (idx == 0)
+            val holder = InflightPlaylist()
+            if (playlistInflight.putIfAbsent(variantUrl, holder) != null) return@forEachIndexed
+            try {
+                prefetchExecutor.execute(PrioritizedTask(priority = if (isPrimaryVariant) 20 else 35 + idx, seq = taskSeq.incrementAndGet()) {
+                    try {
+                        val fetched = fetchPlaylistSingleFlightBody(variantUrl, headersSnapshot)
+                        if (fetched != null) {
+                            holder.result = fetched.first
+                            registerMediaPlaylist(
+                                variantUrl, fetched.first.text, fetched.second,
+                                warmFirstSegment = warmSegments && isPrimaryVariant
+                            )
                         }
+                    } finally {
+                        holder.latch.countDown()
+                        playlistInflight.remove(variantUrl, holder)
                     }
-                    httpClient.newCall(reqBuilder.build()).execute().use { resp ->
-                        if (!resp.isSuccessful) return@use
-                        val ct = resp.header("Content-Type")
-                        val declared = resp.body.contentLength()
-                        if (declared > MAX_PLAYLIST_BYTES) return@use
-                        val bodyText = resp.body.string()
-                        if (bodyText.length <= MAX_PLAYLIST_BYTES && bodyText.trimStart().startsWith("#EXTM3U")) {
-                            cachePlaylist(topVariantUrl, bodyText, ct)
-                            registerMediaPlaylist(topVariantUrl, bodyText, playlistHeaders, warmFirstSegment = true)
-                        }
-                    }
-                }.onFailure { e ->
-                    feLogD(TAG) { "warmUpFromPlaylist variant fetch skipped: ${e.message}" }
-                }
-            })
-        } catch (_: Exception) {
-            // Best effort
+                })
+            } catch (_: Exception) {
+                holder.latch.countDown()
+                playlistInflight.remove(variantUrl, holder)
+            }
         }
     }
 
@@ -676,6 +835,7 @@ internal object FeHlsEngine {
         val rangeHeader = request.header("Range")
 
         // Mutually evict Hydrax cache when FE playback is active (32-bit TV RAM discipline).
+        lastActiveAtMs = System.currentTimeMillis()
         HydraxInterceptor.clearCache()
 
         val match = findPlaylistMatch(segUrl)
@@ -872,8 +1032,17 @@ internal object FeHlsEngine {
         ahead: Int,
         cdnHeaders: Map<String, String>
     ) {
+        val effectiveAhead = when (MemoryPressureGuard.currentLevel()) {
+            MemoryPressureGuard.PressureLevel.NORMAL -> ahead
+            MemoryPressureGuard.PressureLevel.ELEVATED -> minOf(ahead, profile.prefetchMin)
+            MemoryPressureGuard.PressureLevel.CRITICAL -> {
+                segmentCache.trimToMaxBytes(profile.cacheMaxBytes / 2L)
+                0
+            }
+        }
+        if (effectiveAhead <= 0) return
         val total = playlist.segments.size
-        for (offset in 1..ahead) {
+        for (offset in 1..effectiveAhead) {
             val targetIdx = currentIdx + offset
             if (targetIdx >= total) break
             val targetUrl = playlist.segments[targetIdx]
@@ -967,7 +1136,7 @@ internal object FeHlsEngine {
         return newSeg
     }
 
-    private enum class FeOutcome { OK, RETRYABLE, PASS_THROUGH, ABORTED_STALE }
+    private enum class FeOutcome { OK, RETRYABLE, PASS_THROUGH, ABORTED_STALE, LOST_HEDGE }
 
     private fun downloadSegment(
         playlistKey: String,
@@ -977,9 +1146,28 @@ internal object FeHlsEngine {
         headers: Map<String, String>,
         target: FeProgressiveSegment
     ) {
+        // Urgent segments use speculative fresh-socket hedging to defeat zombie/stalled H2 sockets.
+        if (!target.isPrefetch && target.availableBytes == 0) {
+            when (tryFeUrgentHedged(segUrl, cacheKey, headers, target)) {
+                FeHedgeResult.COMPLETED -> return
+                FeHedgeResult.PASS_THROUGH -> {
+                    target.markPassThrough()
+                    return
+                }
+                FeHedgeResult.ABORTED -> {
+                    target.markFailed()
+                    return
+                }
+                FeHedgeResult.RETRYABLE -> {
+                    // Fall through to one quick retry below.
+                }
+            }
+        }
+
         val maxAttempts = 2
         repeat(maxAttempts) { attempt ->
-            val staleNow = (target.cancelled && target.activeReaderCount <= 0) ||
+            val staleNow = target.isFailed ||
+                (target.cancelled && target.activeReaderCount <= 0) ||
                 (target.isPrefetch && !target.isUrgent && isStalePrefetch(playlistKey, segIndex)) ||
                 (target.activeReaderCount <= 0 && !target.isPrefetch && isStalePrefetch(playlistKey, segIndex))
             if (staleNow) {
@@ -988,12 +1176,15 @@ internal object FeHlsEngine {
             }
 
             val startedMs = System.currentTimeMillis()
-            val outcome = downloadOnce(segUrl, headers, target)
+            val outcome = downloadOnce(httpClient, segUrl, headers, target)
             val elapsedMs = System.currentTimeMillis() - startedMs
             when (outcome) {
                 FeOutcome.OK -> {
                     if (target.markComplete()) {
                         adaptivePrefetch.recordTransfer(target.expectedLen.toLong(), elapsedMs)
+                        runCatching { URI(segUrl).host }.getOrNull()?.let { host ->
+                            cdnHostHealth.recordSuccess(host, target.expectedLen.toLong(), elapsedMs)
+                        }
                         // Insert into LRU cache BEFORE inflight.remove() to prevent duplicate fetches.
                         segmentCache.put(cacheKey, target.data)
                     }
@@ -1003,7 +1194,7 @@ internal object FeHlsEngine {
                     target.markPassThrough()
                     return
                 }
-                FeOutcome.ABORTED_STALE -> {
+                FeOutcome.ABORTED_STALE, FeOutcome.LOST_HEDGE -> {
                     target.markFailed()
                     return
                 }
@@ -1024,11 +1215,121 @@ internal object FeHlsEngine {
         target.markFailed()
     }
 
-    private fun downloadOnce(
+    private enum class FeHedgeResult { COMPLETED, PASS_THROUGH, ABORTED, RETRYABLE }
+
+    private fun tryFeUrgentHedged(
         segUrl: String,
+        cacheKey: String,
         headers: Map<String, String>,
         target: FeProgressiveSegment
+    ): FeHedgeResult {
+        val cdnHost = runCatching { URI(segUrl).host }.getOrNull() ?: ""
+        val hedgeDelayMs = if (cdnHost.isNotEmpty()) cdnHostHealth.computeHedgeDelayMs(cdnHost) else 1_600L
+        val winnerClaimed = AtomicBoolean(false)
+        val hedgeFired = AtomicBoolean(false)
+        val hedgeDone = CountDownLatch(1)
+        val hedgeOutcome = AtomicReference<FeOutcome?>(null)
+        val hedgeElapsedRef = AtomicLong(0L)
+
+        val timerFuture = runCatching {
+            hedgeScheduler.schedule({
+                if (winnerClaimed.get() || target.availableBytes > 0 || target.isFailed ||
+                    target.isComplete || (target.cancelled && target.activeReaderCount <= 0)
+                ) {
+                    return@schedule
+                }
+                if (!hedgeFired.compareAndSet(false, true)) return@schedule
+                try {
+                    urgentExecutor.execute {
+                        val hStart = System.currentTimeMillis()
+                        try {
+                            val res = downloadOnce(
+                                client = hedgeHttpClient,
+                                segUrl = segUrl,
+                                headers = headers,
+                                target = target,
+                                claimLock = winnerClaimed,
+                                isSecondary = true,
+                                cancelPeer = { target.activeCall?.cancel() }
+                            )
+                            hedgeElapsedRef.set(System.currentTimeMillis() - hStart)
+                            hedgeOutcome.set(res)
+                        } catch (_: Exception) {
+                            hedgeOutcome.set(FeOutcome.RETRYABLE)
+                        } finally {
+                            hedgeDone.countDown()
+                        }
+                    }
+                } catch (_: Exception) {
+                    hedgeOutcome.set(FeOutcome.RETRYABLE)
+                    hedgeDone.countDown()
+                }
+            }, hedgeDelayMs, TimeUnit.MILLISECONDS)
+        }.getOrNull()
+
+        val pStart = System.currentTimeMillis()
+        val pOutcome = downloadOnce(
+            client = httpClient,
+            segUrl = segUrl,
+            headers = headers,
+            target = target,
+            claimLock = winnerClaimed,
+            isSecondary = false,
+            cancelPeer = { target.secondaryCall?.cancel() }
+        )
+        val pElapsed = System.currentTimeMillis() - pStart
+        timerFuture?.cancel(false)
+
+        if (pOutcome == FeOutcome.OK && target.markComplete()) {
+            adaptivePrefetch.recordTransfer(target.expectedLen.toLong(), pElapsed)
+            if (cdnHost.isNotEmpty()) cdnHostHealth.recordSuccess(cdnHost, target.expectedLen.toLong(), pElapsed)
+            segmentCache.put(cacheKey, target.data)
+            return FeHedgeResult.COMPLETED
+        }
+
+        if (hedgeFired.get()) {
+            try {
+                hedgeDone.await()
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return FeHedgeResult.ABORTED
+            }
+            val hOutcome = hedgeOutcome.get()
+            if (hOutcome == FeOutcome.OK && target.markComplete()) {
+                val hElapsed = hedgeElapsedRef.get().coerceAtLeast(1L)
+                adaptivePrefetch.recordTransfer(target.expectedLen.toLong(), hElapsed)
+                if (cdnHost.isNotEmpty()) cdnHostHealth.recordSuccess(cdnHost, target.expectedLen.toLong(), hElapsed)
+                segmentCache.put(cacheKey, target.data)
+                return FeHedgeResult.COMPLETED
+            }
+            if (pOutcome == FeOutcome.PASS_THROUGH || hOutcome == FeOutcome.PASS_THROUGH) {
+                return FeHedgeResult.PASS_THROUGH
+            }
+            if (pOutcome == FeOutcome.ABORTED_STALE || hOutcome == FeOutcome.ABORTED_STALE ||
+                (target.cancelled && target.activeReaderCount <= 0)
+            ) {
+                return FeHedgeResult.ABORTED
+            }
+            return FeHedgeResult.RETRYABLE
+        }
+
+        return when (pOutcome) {
+            FeOutcome.PASS_THROUGH -> FeHedgeResult.PASS_THROUGH
+            FeOutcome.ABORTED_STALE -> FeHedgeResult.ABORTED
+            else -> FeHedgeResult.RETRYABLE
+        }
+    }
+
+    private fun downloadOnce(
+        client: OkHttpClient,
+        segUrl: String,
+        headers: Map<String, String>,
+        target: FeProgressiveSegment,
+        claimLock: AtomicBoolean? = null,
+        isSecondary: Boolean = false,
+        cancelPeer: (() -> Unit)? = null
     ): FeOutcome {
+        var wonClaim = (claimLock == null)
         return try {
             val reqBuilder = Request.Builder()
                 .url(segUrl)
@@ -1046,10 +1347,13 @@ internal object FeHlsEngine {
             }
             val req = reqBuilder.build()
             val cdnHost = req.url.host
-            val call = httpClient.newCall(req)
-            target.activeCall = call
-            if (target.cancelled && target.activeReaderCount <= 0) {
+            val call = client.newCall(req)
+            if (isSecondary) target.secondaryCall = call else target.activeCall = call
+            if (target.isFailed || (target.cancelled && target.activeReaderCount <= 0)) {
                 return FeOutcome.ABORTED_STALE
+            }
+            if (claimLock != null && claimLock.get()) {
+                return FeOutcome.LOST_HEDGE
             }
             try {
                 val proceedStart = System.currentTimeMillis()
@@ -1140,36 +1444,75 @@ internal object FeHlsEngine {
                     if (existingExp > 0 && existingExp != cleanLen) {
                         return FeOutcome.PASS_THROUGH
                     }
+
+                    // Claim single-writer ownership only AFTER PNG-stripped TS sync & length are verified.
+                    if (claimLock != null) {
+                        if (!claimLock.compareAndSet(false, true)) {
+                            return FeOutcome.LOST_HEDGE
+                        }
+                        wonClaim = true
+                        cancelPeer?.invoke()
+                    }
+
                     val targetData = target.initHeader(cleanLen, body.contentType() ?: MEDIA_TYPE_TS)
                         ?: return FeOutcome.PASS_THROUGH
 
                     val input = source.inputStream()
+                    val streamStartMs = System.currentTimeMillis()
+                    var bytesReadThisAttempt = 0L
                     var totalRead = 0
+                    var lastPublished = target.availableBytes
                     var scratchBuf: ByteArray? = null
+
+                    // Immediately flush any clean TS bytes already sitting in Okio's buffer from peek().
+                    val preBuffered = minOf(source.buffer.size.toInt(), cleanLen)
+                    if (preBuffered > 0 && lastPublished == 0) {
+                        val n0 = input.read(targetData, 0, preBuffered)
+                        if (n0 > 0) {
+                            totalRead = n0
+                            bytesReadThisAttempt = n0.toLong()
+                            target.advancePublished(totalRead)
+                            lastPublished = totalRead
+                        }
+                    }
+
+                    val allowTrickleAbort = !target.isPrefetch && (claimLock != null)
                     while (true) {
-                        if ((call.isCanceled() || target.cancelled) && target.activeReaderCount <= 0) {
+                        if (target.isFailed || ((call.isCanceled() || target.cancelled) && target.activeReaderCount <= 0)) {
                             return FeOutcome.ABORTED_STALE
                         }
                         val avail = target.availableBytes
                         if (totalRead >= avail) {
-                            val chunkCap = if (!target.isPrefetch && totalRead < INITIAL_URGENT_THRESHOLD) {
-                                INITIAL_URGENT_CHUNK_BYTES
-                            } else {
-                                STREAM_READ_BUF_BYTES
-                            }
+                            val isUrgentStart = !target.isPrefetch && totalRead < INITIAL_URGENT_THRESHOLD
+                            val chunkCap = if (isUrgentStart) INITIAL_URGENT_CHUNK_BYTES else STREAM_READ_BUF_BYTES
                             val maxChunk = minOf(chunkCap, cleanLen - totalRead)
                             if (maxChunk <= 0) break
                             val n = input.read(targetData, totalRead, maxChunk)
                             if (n == -1) break
                             totalRead += n
-                            target.advancePublished(totalRead)
+                            bytesReadThisAttempt += n
+                            if (isUrgentStart || totalRead - lastPublished >= STREAM_READ_BUF_BYTES || totalRead == cleanLen) {
+                                target.advancePublished(totalRead)
+                                lastPublished = totalRead
+                            }
+                            if (allowTrickleAbort &&
+                                isTrickleStalled(System.currentTimeMillis() - streamStartMs, bytesReadThisAttempt, totalRead, cleanLen)
+                            ) {
+                                feLogW(TAG) { "downloadOnce: bị bóp băng thông (<96 KB/s) url=$segUrl -> cắt chuyển socket mới" }
+                                call.cancel()
+                                return FeOutcome.RETRYABLE
+                            }
                         } else {
                             // Retry overlap path: keep already-published prefix immutable.
                             val buf = scratchBuf ?: ByteArray(STREAM_READ_BUF_BYTES).also { scratchBuf = it }
                             val n = input.read(buf, 0, minOf(buf.size, avail - totalRead))
                             if (n == -1) break
                             totalRead += n
+                            bytesReadThisAttempt += n
                         }
+                    }
+                    if (totalRead > lastPublished) {
+                        target.advancePublished(totalRead)
                     }
 
                     if (totalRead != cleanLen) {
@@ -1179,10 +1522,17 @@ internal object FeHlsEngine {
                     FeOutcome.OK
                 }
             } finally {
-                if (target.activeCall === call) target.activeCall = null
+                if (isSecondary) {
+                    if (target.secondaryCall === call) target.secondaryCall = null
+                } else {
+                    if (target.activeCall === call) target.activeCall = null
+                }
             }
         } catch (e: Exception) {
-            if (target.activeReaderCount <= 0 && (target.cancelled || target.isPrefetch) && e is IOException) {
+            if (claimLock != null && !wonClaim && claimLock.get()) {
+                return FeOutcome.LOST_HEDGE
+            }
+            if (target.isFailed || (target.activeReaderCount <= 0 && (target.cancelled || target.isPrefetch) && e is IOException)) {
                 return FeOutcome.ABORTED_STALE
             }
             feLogW(TAG) { "downloadOnce: error url=$segUrl -> ${e.message}" }

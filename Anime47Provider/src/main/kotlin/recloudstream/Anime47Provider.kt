@@ -174,6 +174,15 @@ internal fun isTransientHttpCode(code: Int): Boolean =
     code == 429 || code == 502 || code == 503 || code == 504
 
 /**
+ * Pure helper: triggers zero-latency next-episode preload once playback crosses 85% of a real
+ * episode (>= 60s), covering ending skips (~88-90%) and full ending playback cleanly.
+ */
+internal fun shouldPreloadNextEpisode(positionMs: Long, durationMs: Long): Boolean {
+    if (durationMs < 60_000L || durationMs > Long.MAX_VALUE / 100L || positionMs <= 0L) return false
+    return positionMs >= (durationMs * 85L) / 100L
+}
+
+/**
  * Pure zero-reflection parser for episode data payloads (`"123"` or `"[123,456]"`).
  * Avoids Jackson `TypeReference` + reflection allocations on every `onWatchProgress` tick and `loadLinks`.
  */
@@ -256,42 +265,32 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
     // mặc định, thử lần lượt các domain dự phòng, và nếu không domain nào dùng được thì
     // tự dò từ file JS của site. Port lại từ bản dịch ngược Anime47_5.cs3.
     private val apiBaseUrl = "https://animevui.com/api"
-    private val apiFallbacks = listOf("https://animevui.com/api")
     private val apiBaseMutex = Mutex()
     @Volatile private var resolvedApiBase: String? = null
+    @Volatile private var siteFallbackAttempted: Boolean = false
 
-    private suspend fun apiBase(): String {
-        resolvedApiBase?.let { return it }
+    /**
+     * Zero-RTT cold start: uses `apiBaseUrl` immediately without wasting a blocking 45 KB probe
+     * round-trip on startup; falls back to auto-detecting the API domain from site JS lazily only
+     * if a real API request hits an I/O failure.
+     */
+    private fun apiBase(): String = resolvedApiBase ?: apiBaseUrl
+
+    private suspend fun recoverApiBaseFromSite(failedBase: String): String? {
+        if (siteFallbackAttempted) return null
         return apiBaseMutex.withLock {
-            resolvedApiBase?.let { return@withLock it }
-            for (base in apiFallbacks) {
-                if (probeApi(base)) {
-                    logD(TAG) { "API base = $base" }
-                    resolvedApiBase = base
-                    return@withLock base
-                }
-            }
+            val current = resolvedApiBase
+            if (current != null && current != failedBase) return@withLock current
+            if (siteFallbackAttempted) return@withLock null
+            siteFallbackAttempted = true
             val detected = detectApiBaseFromSite()
-            val result = detected ?: apiBaseUrl
-            logD(TAG) { "API base (tự dò từ site) = $result" }
-            // Chỉ cache khi dò được; nếu không, lần sau thử lại thay vì kẹt vào domain chết.
-            if (detected != null) resolvedApiBase = detected
-            result
-        }
-    }
-
-    private suspend fun probeApi(base: String): Boolean {
-        return try {
-            val txt = app.get(
-                "$base/anime/filter?lang=vi&page=1",
-                interceptor = interceptor,
-                timeout = 8
-            ).text
-            txt.contains("\"success\"") || txt.contains("\"data\"")
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            false
+            if (detected != null && detected != failedBase) {
+                logD(TAG) { "API base fallback detected from site = $detected" }
+                resolvedApiBase = detected
+                detected
+            } else {
+                null
+            }
         }
     }
 
@@ -453,6 +452,22 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
 
         val progressSeconds = (positionMs / 1000L).toInt()
         if (progressSeconds <= 0) return // chưa xem gì đáng kể, không cần báo
+
+        // Zero-latency episode transition: at >= 85%, pre-warm the next episode's watch API,
+        // metadata/playlists, CDN DNS, and first segment in the background (deduplicated once/ep).
+        if (shouldPreloadNextEpisode(positionMs, durationMs)) {
+            val shouldLaunch = synchronized(Session.prewarmedNextEpisodes) {
+                if (Session.prewarmedNextEpisodes.containsKey(resolvedEpisodeId)) {
+                    false
+                } else {
+                    Session.prewarmedNextEpisodes[resolvedEpisodeId] = true
+                    true
+                }
+            }
+            if (shouldLaunch) {
+                backgroundScope.launch { preloadNextEpisode(resolvedEpisodeId) }
+            }
+        }
 
         // SỬA LỖI (structured concurrency): dùng catchNonCancellation() thay vì catch
         // trần — xem ghi chú đầy đủ tại khai báo hàm helper ở đầu file. Quan trọng ở
@@ -778,6 +793,120 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
         cache[url] = System.currentTimeMillis() to cookie
     }
 
+    private fun feHostKey(url: String): String? =
+        runCatching { java.net.URI(url).host?.lowercase(Locale.ROOT) }.getOrNull()?.takeIf { it.isNotBlank() }
+
+    private fun feHostCookieGet(url: String): String? {
+        val host = feHostKey(url) ?: return null
+        return Session.feCookieByHost[host]?.takeIf { System.currentTimeMillis() - it.first < 600_000L }?.second
+    }
+
+    private fun feHostCookiePut(url: String, cookie: String) {
+        val host = feHostKey(url) ?: return
+        val cache = Session.feCookieByHost
+        if (cache.size > 16) {
+            val now = System.currentTimeMillis()
+            cache.entries.removeAll { now - it.value.first >= 600_000L }
+            if (cache.size > 16) cache.clear()
+        }
+        cache[host] = System.currentTimeMillis() to cookie
+    }
+
+    private fun watchPreloadGet(episodeId: Int): ApiWatchResponse? {
+        val hit = Session.watchPreloadCache[episodeId] ?: return null
+        if (System.currentTimeMillis() - hit.first >= WATCH_PRELOAD_TTL_MS) {
+            Session.watchPreloadCache.remove(episodeId, hit)
+            return null
+        }
+        return hit.second
+    }
+
+    private fun watchPreloadPut(episodeId: Int, resp: ApiWatchResponse) {
+        val cache = Session.watchPreloadCache
+        val now = System.currentTimeMillis()
+        if (cache.size >= MAX_WATCH_PRELOAD_ENTRIES) {
+            cache.entries.removeAll { now - it.value.first >= WATCH_PRELOAD_TTL_MS }
+            if (cache.size >= MAX_WATCH_PRELOAD_ENTRIES) {
+                val oldestKey = cache.entries.minByOrNull { it.value.first }?.key
+                if (oldestKey != null) cache.remove(oldestKey)
+            }
+        }
+        cache[episodeId] = now to resp
+    }
+
+    private fun buildFeHeaders(url: String, referer: String, cookie: String? = null): MutableMap<String, String> {
+        val headers = mutableMapOf(
+            "Referer" to referer,
+            "User-Agent" to "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
+            "sec-ch-ua" to "\"Chromium\";v=\"120\", \"Not?A_Brand\";v=\"24\"",
+            "sec-ch-ua-mobile" to "?1",
+            "sec-ch-ua-platform" to "\"Android\""
+        )
+        if (url.contains("vlogphim.net", ignoreCase = true)) {
+            // RFC 6454 Origin must NOT have a trailing slash; OkHttp sets Host/:authority automatically.
+            headers["Origin"] = mainUrl.trimEnd('/')
+        }
+        if (!cookie.isNullOrEmpty()) {
+            headers["Cookie"] = cookie
+        }
+        return headers
+    }
+
+    /**
+     * Best-effort next-episode preload triggered at >=85% watch progress:
+     * caches the next episode's watch API, pre-warms metadata/playlists + DNS for all servers,
+     * and pre-fetches segment 0 ONLY for the currently active playback engine (zero RAM/bandwidth waste).
+     */
+    private suspend fun preloadNextEpisode(currentEpisodeId: Int) {
+        if (MemoryPressureGuard.currentLevel() != MemoryPressureGuard.PressureLevel.NORMAL) return
+        val nextIds = synchronized(Session.nextEpisodeMap) { Session.nextEpisodeMap[currentEpisodeId] } ?: return
+        if (nextIds.isEmpty()) return
+
+        val hyLast = HydraxInterceptor.lastActiveAtMs
+        val feLast = FeHlsEngine.lastActiveAtMs
+        val preferHy = hyLast > 0L && hyLast >= feLast
+        val preferFe = feLast > 0L && feLast >= hyLast
+        val referer = "$mainUrl/"
+
+        catchNonCancellation({
+            for (nextId in nextIds.take(2)) {
+                if (MemoryPressureGuard.currentLevel() != MemoryPressureGuard.PressureLevel.NORMAL) break
+                val watchResp: ApiWatchResponse = watchPreloadGet(nextId)
+                    ?: fetchApi<ApiWatchResponse?>("${apiBase()}/anime/watch/episode/$nextId?lang=vi")
+                    ?: continue
+                watchPreloadPut(nextId, watchResp)
+                val streams = watchResp.streams.orEmpty()
+                logD(TAG) { "preloadNextEpisode: current=$currentEpisodeId -> next=$nextId (${streams.size} streams, preferHy=$preferHy, preferFe=$preferFe)" }
+                for (stream in streams) {
+                    val url = stream.url?.takeIf { it.isNotBlank() } ?: continue
+                    when {
+                        HydraxExtractor.isHydraxUrl(url) -> {
+                            catchNonCancellation({
+                                HydraxExtractor.prewarmStream(url, referer, warmSegment0 = preferHy)
+                            }, onError = { e ->
+                                logD(TAG) { "preloadNextEpisode: HY prewarm lỗi next=$nextId: ${e.message}" }
+                            })
+                        }
+                        url.contains("drive.google.com", ignoreCase = true) ||
+                            url.contains("youtube.com", ignoreCase = true) ||
+                            url.contains("youtu.be", ignoreCase = true) ||
+                            url.substringBefore('?').endsWith(".mp4", ignoreCase = true) -> Unit
+                        else -> {
+                            val cookie = feCookieGet(url) ?: feHostCookieGet(url)
+                            val headers = buildFeHeaders(url, referer, cookie)
+                            FeHlsEngine.warmUpUrlAsync(url, headers, warmSegments = preferFe)
+                        }
+                    }
+                }
+            }
+        }, onError = { e ->
+            logD(TAG) { "preloadNextEpisode: bỏ qua lỗi current=$currentEpisodeId: ${e.message}" }
+        })
+    }
+
+    private val WATCH_PRELOAD_TTL_MS = 240_000L
+    private val MAX_WATCH_PRELOAD_ENTRIES = 6
+
     private val API_CACHE_TTL_MS = 90_000L
 
     private fun apiCacheGet(url: String): String? {
@@ -805,9 +934,10 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
         }
         logD(TAG) { "fetchApi: GET url=$url" }
         val headers = getAuthHeaders()
+        var activeUrl = url
         val firstResponse = try {
             app.get(
-                url,
+                activeUrl,
                 headers = headers,
                 interceptor = interceptor,
                 timeout = 15
@@ -815,8 +945,21 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.e(TAG, "fetchApi: THẤT BẠI - lỗi mạng khi GET url=$url: ${e.message}", e)
-            throw e
+            // Lazy domain recovery if default apiBaseUrl becomes unreachable (0ms cost on healthy runs).
+            val curBase = apiBase()
+            val recovered = if (activeUrl.startsWith(curBase)) recoverApiBaseFromSite(curBase) else null
+            if (recovered != null) {
+                activeUrl = recovered + activeUrl.removePrefix(curBase)
+                app.get(
+                    activeUrl,
+                    headers = headers,
+                    interceptor = interceptor,
+                    timeout = 15
+                )
+            } else {
+                Log.e(TAG, "fetchApi: THẤT BẠI - lỗi mạng khi GET url=$activeUrl: ${e.message}", e)
+                throw e
+            }
         }
         logD(TAG) { "fetchApi: url=$url trả về HTTP code=${firstResponse.code} successful=${firstResponse.isSuccessful}" }
 
@@ -844,14 +987,14 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
             // response gốc (text) là lựa chọn hợp lý duy nhất; looksExpiredOrUnauthorized()
             // bên dưới sẽ bắt lại và báo lỗi rõ ràng cho người dùng trong cả hai trường hợp.
             if (retryHeaders.containsKey("Authorization")) {
-                logD(TAG) { "fetchApi: retry GET url=$url với token mới" }
+                logD(TAG) { "fetchApi: retry GET url=$activeUrl với token mới" }
                 val retryResponse = app.get(
-                    url,
+                    activeUrl,
                     headers = retryHeaders,
                     interceptor = interceptor,
                     timeout = 15
                 )
-                logD(TAG) { "fetchApi: retry url=$url trả về HTTP code=${retryResponse.code} successful=${retryResponse.isSuccessful}" }
+                logD(TAG) { "fetchApi: retry url=$activeUrl trả về HTTP code=${retryResponse.code} successful=${retryResponse.isSuccessful}" }
                 text = retryResponse.text
             } else {
                 logW(TAG) { "fetchApi: url=$url không retry được vì không lấy được token mới (chưa đăng nhập hoặc login lại thất bại)" }
@@ -1074,17 +1217,31 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
                 .flatMap { it.episodes }
                 .filter { it.number != null }
 
-            val episodes = episodeItems
+            val sortedEpisodeGroups = episodeItems
                 .groupBy { it.number!! }
+                .entries
+                .sortedBy { it.key }
                 .map { (number, items) ->
                     val ids = items.map { it.id }.distinct()
                     val data = ids.joinToString(prefix = "[", postfix = "]")
-                    newEpisode(data) {
+                    ids to newEpisode(data) {
                         this.name = "Tập $number"
                         this.episode = number
                     }
                 }
-                .sortedBy { it.episode }
+
+            synchronized(Session.nextEpisodeMap) {
+                for (i in 0 until sortedEpisodeGroups.lastIndex) {
+                    val nextIds = sortedEpisodeGroups[i + 1].first
+                    if (nextIds.isNotEmpty()) {
+                        for (epId in sortedEpisodeGroups[i].first) {
+                            Session.nextEpisodeMap[epId] = nextIds
+                        }
+                    }
+                }
+            }
+
+            val episodes = sortedEpisodeGroups.map { it.second }
 
             val recommendations = recsResponse?.data?.mapNotNull { item ->
                 val link = fixUrl(item.link) ?: return@mapNotNull null
@@ -1210,8 +1367,12 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
         // không dừng đúng lúc như kỳ vọng.
         catchNonCancellation({
             logD(TAG) { "loadEpisodeStreams: episodeId=$episodeId gọi watch-info API" }
+            val preloaded = watchPreloadGet(episodeId)
             val watchResponse: ApiWatchResponse? =
-                fetchApi("${apiBase()}/anime/watch/episode/$episodeId?lang=vi")
+                preloaded ?: fetchApi("${apiBase()}/anime/watch/episode/$episodeId?lang=vi")
+            if (preloaded != null) {
+                logD(TAG) { "loadEpisodeStreams: episodeId=$episodeId HIT watchPreloadCache (0ms!)" }
+            }
             val streams = watchResponse?.streams
             if (streams == null) {
                 Log.e(TAG, "loadEpisodeStreams: episodeId=$episodeId DỪNG - watch-info trả về null hoặc không có 'streams' (watchResponse=$watchResponse)")
@@ -1324,25 +1485,17 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
         // Chấp nhận mọi server có URL hợp lệ (FE, Backup, ...).
         logD(TAG) { "loadSingleStream: server=${stream.server_name} nhận diện là FE/khác (mp4=$isDirectMp4 quality=$parsedQuality)" }
 
-        var cookieHeader: String? = null
-
-        val headers = mutableMapOf(
-            "Referer" to referer,
-            "User-Agent" to "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
-            "sec-ch-ua" to "\"Chromium\";v=\"120\", \"Not?A_Brand\";v=\"24\"",
-            "sec-ch-ua-mobile" to "?1",
-            "sec-ch-ua-platform" to "\"Android\""
-        )
-
-        if (url.contains("vlogphim.net", ignoreCase = true)) {
-            // RFC 6454 Origin must NOT have a trailing slash; OkHttp sets Host/:authority automatically.
-            headers["Origin"] = mainUrl.trimEnd('/')
+        val headers = buildFeHeaders(url, referer)
+        if (headers.containsKey("Origin")) {
             logD(TAG) { "loadSingleStream: server=${stream.server_name} nhận diện url vlogphim.net, thêm Origin=${headers["Origin"]}" }
         }
 
-        // Preflight FE playlist once: captures Set-Cookie AND caches + pre-warms the .m3u8 playlist
-        // & first segment(s) in FeHlsEngine so ExoPlayer starts with 0ms playlist RTT and stripped seg[0].
-        cookieHeader = feCookieGet(url)
+        // Zero-blocking FE startup:
+        // - Cold session (neither URL nor host cookie cached yet): run a single fast preflight to
+        //   capture Set-Cookie + warm playlist/seg0.
+        // - Warm host (Episode 2+, replay, or preloaded next ep): skip blocking preflight (0ms!)
+        //   and trigger single-flight async warm-up so ExoPlayer launches immediately and joins it.
+        var cookieHeader: String? = feCookieGet(url) ?: feHostCookieGet(url)
         var preflightOk = false
         var preflightPlaylistText: String? = null
         if (!isDirectMp4 && cookieHeader == null) catchNonCancellation({
@@ -1350,7 +1503,7 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
                 url,
                 headers = headers,
                 interceptor = interceptor,
-                timeout = 6
+                timeout = 5
             )
             preflight.okhttpResponse.use { okResp ->
                 val contentType = okResp.header("Content-Type") ?: ""
@@ -1381,15 +1534,24 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
             logW(TAG) { "loadSingleStream: server=${stream.server_name} PREFLIGHT LỖI khi kiểm tra url=$url: ${e.message}" }
         })
 
-        if (preflightOk) feCookiePut(url, cookieHeader ?: "")
+        if (preflightOk) {
+            val cookieVal = cookieHeader ?: ""
+            feCookiePut(url, cookieVal)
+            feHostCookiePut(url, cookieVal)
+        }
         val resolvedCookie = cookieHeader
         if (!resolvedCookie.isNullOrEmpty()) {
             headers["Cookie"] = resolvedCookie
         }
 
-        // Kick off background variant playlist & segment 0 warm-up while ExoPlayer initializes.
-        preflightPlaylistText?.let { playlistText ->
-            FeHlsEngine.warmUpFromPlaylist(url, playlistText, headers)
+        // Kick off background variant playlist & segment 0+1 warm-up while ExoPlayer initializes.
+        if (!isDirectMp4) {
+            val preflightText = preflightPlaylistText
+            if (preflightText != null) {
+                FeHlsEngine.warmUpFromPlaylist(url, preflightText, HashMap(headers), warmSegments = true)
+            } else {
+                FeHlsEngine.warmUpUrlAsync(url, HashMap(headers), warmSegments = true)
+            }
         }
 
         val feLoaded = catchNonCancellation({
@@ -1522,16 +1684,17 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
                 (contentType.contains("mpegurl", ignoreCase = true) || requestUrl.contains("/m3u8/"))
             ) {
                 runCatching {
-                    val peekedSource = response.body.source().peek()
-                    if (!peekedSource.request(512L * 1024L + 1L)) {
-                        val playlistText = peekedSource.readUtf8()
-                        if (playlistText.trimStart().startsWith("#EXTM3U")) {
-                            val reqHdrs = LinkedHashMap<String, String>(8)
-                            for (i in 0 until request.headers.size) {
-                                reqHdrs[request.headers.name(i)] = request.headers.value(i)
+                    response.body.source().peek().use { peekedSource ->
+                        if (!peekedSource.request(512L * 1024L + 1L)) {
+                            val playlistText = peekedSource.readUtf8()
+                            if (playlistText.trimStart().startsWith("#EXTM3U")) {
+                                val reqHdrs = LinkedHashMap<String, String>(8)
+                                for (i in 0 until request.headers.size) {
+                                    reqHdrs[request.headers.name(i)] = request.headers.value(i)
+                                }
+                                FeHlsEngine.cachePlaylist(requestUrl, playlistText, contentType.ifBlank { null })
+                                FeHlsEngine.registerMediaPlaylist(requestUrl, playlistText, reqHdrs, warmFirstSegment = true)
                             }
-                            FeHlsEngine.cachePlaylist(requestUrl, playlistText, contentType.ifBlank { null })
-                            FeHlsEngine.registerMediaPlaylist(requestUrl, playlistText, reqHdrs, warmFirstSegment = true)
                         }
                     }
                 }.onFailure { e ->
@@ -1817,6 +1980,14 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
         internal val sharedCheckinDone = AtomicBoolean(false)
         internal val apiCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, String>>()
         internal val feCookieCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, String>>()
+        internal val feCookieByHost = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, String>>()
+        internal val watchPreloadCache = java.util.concurrent.ConcurrentHashMap<Int, Pair<Long, ApiWatchResponse>>()
+        internal val nextEpisodeMap = object : LinkedHashMap<Int, List<Int>>(64, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, List<Int>>?): Boolean = size > 128
+        }
+        internal val prewarmedNextEpisodes = object : LinkedHashMap<Int, Boolean>(32, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, Boolean>?): Boolean = size > 64
+        }
         // Learned PNG-wrapper offset per CDN host so segments take the O(1) zero-copy fast path.
         internal val lastGoodOffsetByHost = java.util.concurrent.ConcurrentHashMap<String, Int>()
 
@@ -1826,6 +1997,9 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
             sharedCheckinDone.set(false)
             apiCache.clear()
             feCookieCache.clear()
+            feCookieByHost.clear()
+            watchPreloadCache.clear()
+            synchronized(prewarmedNextEpisodes) { prewarmedNextEpisodes.clear() }
             FeHlsEngine.clearAll()
         }
 

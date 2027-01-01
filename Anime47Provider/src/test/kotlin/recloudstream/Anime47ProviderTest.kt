@@ -193,4 +193,22 @@ class Anime47ProviderTest {
         assertNull(normalizeShowStatus("Upcoming"))
         assertNull(normalizeShowStatus(null))
     }
+
+    @Test
+    fun `shouldPreloadNextEpisode triggers at 85 percent for real episodes and ignores short clips`() {
+        // 24-minute episode (1,440,000 ms): 85% = 1,224,000 ms
+        assertFalse(shouldPreloadNextEpisode(positionMs = 0L, durationMs = 1_440_000L))
+        assertFalse(shouldPreloadNextEpisode(positionMs = 1_223_999L, durationMs = 1_440_000L))
+        assertTrue(shouldPreloadNextEpisode(positionMs = 1_224_000L, durationMs = 1_440_000L))
+        assertTrue(shouldPreloadNextEpisode(positionMs = 1_380_000L, durationMs = 1_440_000L))
+
+        // Minimum valid 60s episode
+        assertFalse(shouldPreloadNextEpisode(positionMs = 50_999L, durationMs = 60_000L))
+        assertTrue(shouldPreloadNextEpisode(positionMs = 51_000L, durationMs = 60_000L))
+
+        // Short clips (<60s) or invalid durations must not trigger preload
+        assertFalse(shouldPreloadNextEpisode(positionMs = 55_000L, durationMs = 59_999L))
+        assertFalse(shouldPreloadNextEpisode(positionMs = 10_000L, durationMs = 0L))
+        assertFalse(shouldPreloadNextEpisode(positionMs = -5_000L, durationMs = 1_440_000L))
+    }
 }

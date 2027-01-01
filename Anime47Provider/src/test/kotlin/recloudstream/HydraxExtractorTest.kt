@@ -346,16 +346,20 @@ class HydraxExtractorTest {
 
     @Test
     fun `AdaptivePrefetchController scales window with EWMA throughput`() {
-        val ctrl = AdaptivePrefetchController(minAhead = 2, defaultAhead = 4, maxAhead = 6)
+        val ctrl = AdaptivePrefetchController(minAhead = 2, defaultAhead = 4, maxAhead = 8)
         assertEquals(4, ctrl.currentAhead()) // no samples yet
 
         // Slow network: 500 KB/s
         ctrl.recordTransfer(500_000L, 1000L)
         assertEquals(2, ctrl.currentAhead())
 
-        // Fast network samples push EWMA > 4 MB/s
+        // Fast network samples push EWMA into 4-8 MB/s tier (maxAhead - 1 = 7)
         repeat(6) { ctrl.recordTransfer(6_000_000L, 1000L) }
-        assertEquals(6, ctrl.currentAhead())
+        assertEquals(7, ctrl.currentAhead())
+
+        // Ultra-fast network samples push EWMA >= 8 MB/s -> full maxAhead (8)
+        repeat(6) { ctrl.recordTransfer(12_000_000L, 1000L) }
+        assertEquals(8, ctrl.currentAhead())
     }
 
     @Test
@@ -450,26 +454,29 @@ class HydraxExtractorTest {
     @Test
     fun `computeMemoryProfile scales cache and prefetch safely for 32-bit 1-2GB Android TV 12`() {
         val low1gb = HydraxPure.computeMemoryProfile(heapMb = 192L, cpuCores = 4)
-        assertEquals(12L * 1024 * 1024, low1gb.cacheMaxBytes)
+        assertEquals(14L * 1024 * 1024, low1gb.cacheMaxBytes)
+        assertEquals(1, low1gb.poolMaxSpareBuffers)
         assertEquals(1, low1gb.prefetchMin)
         assertEquals(2, low1gb.prefetchDefault)
-        assertEquals(3, low1gb.prefetchMax)
+        assertEquals(4, low1gb.prefetchMax)
         assertEquals(2, low1gb.prefetchThreads)
 
         val tv2gb = HydraxPure.computeMemoryProfile(heapMb = 256L, cpuCores = 4)
-        assertEquals(20L * 1024 * 1024, tv2gb.cacheMaxBytes)
-        assertEquals(2, tv2gb.prefetchDefault)
-        assertEquals(4, tv2gb.prefetchMax)
-        assertEquals(2, tv2gb.prefetchThreads)
+        assertEquals(26L * 1024 * 1024, tv2gb.cacheMaxBytes)
+        assertEquals(2, tv2gb.poolMaxSpareBuffers)
+        assertEquals(3, tv2gb.prefetchDefault)
+        assertEquals(5, tv2gb.prefetchMax)
+        assertEquals(3, tv2gb.prefetchThreads)
 
         val mid3gb = HydraxPure.computeMemoryProfile(heapMb = 384L, cpuCores = 4)
-        assertEquals(32L * 1024 * 1024, mid3gb.cacheMaxBytes)
+        assertEquals(44L * 1024 * 1024, mid3gb.cacheMaxBytes)
+        assertEquals(8, mid3gb.prefetchMax)
         assertEquals(2, mid3gb.prefetchThreads) // capped by 4 cores / 2
 
         val high8gb = HydraxPure.computeMemoryProfile(heapMb = 768L, cpuCores = 8)
-        assertEquals(48L * 1024 * 1024, high8gb.cacheMaxBytes)
-        assertEquals(6, high8gb.prefetchMax)
-        assertEquals(3, high8gb.prefetchThreads)
+        assertEquals(72L * 1024 * 1024, high8gb.cacheMaxBytes)
+        assertEquals(10, high8gb.prefetchMax)
+        assertEquals(4, high8gb.prefetchThreads)
     }
 
     @Test
@@ -607,5 +614,174 @@ class HydraxExtractorTest {
         assertTrue(done.await(3, TimeUnit.SECONDS))
         assertFalse(failed.get())
         assertArrayEquals(expected, readOut)
+    }
+
+    // ===================== Round 5: Zero-alloc buffer pool, mirror striping, moov prefix =====================
+
+    @Test
+    fun `FragmentBufferPool and RefCountedBuffer recycle exact array without use-after-free`() {
+        val pool = FragmentBufferPool(fragmentSize = 1024, maxSpareBuffers = 2)
+        val b1 = pool.acquire(1024)
+        val raw1 = b1.bytes
+        assertEquals(1, b1.refCount())
+        assertEquals(0, pool.spareCount())
+
+        // Retain simulates a second owner (e.g. cache + active reader).
+        assertTrue(b1.retain())
+        assertEquals(2, b1.refCount())
+
+        // Releasing first owner must NOT recycle while second owner still holds it.
+        b1.release()
+        assertEquals(1, b1.refCount())
+        assertEquals(0, pool.spareCount())
+
+        // Releasing last owner recycles array into pool and prevents future retain().
+        b1.release()
+        assertEquals(0, b1.refCount())
+        assertFalse(b1.retain())
+        assertEquals(1, pool.spareCount())
+
+        // Next acquire reuses exact same ByteArray instance (zero mmap/GC allocation).
+        val b2 = pool.acquire(1024)
+        assertTrue("Expected pool to hand back exact recycled ByteArray", b2.bytes === raw1)
+        assertEquals(0, pool.spareCount())
+
+        // Non-fragment tail size bypasses pool completely.
+        val tail = pool.acquire(500)
+        tail.release()
+        assertEquals(0, pool.spareCount())
+
+        b2.release()
+        assertEquals(1, pool.spareCount())
+        pool.clear()
+        assertEquals(0, pool.spareCount())
+    }
+
+    @Test
+    fun `PooledByteLruCache recycles evicted buffers only after active readers detach`() {
+        val pool = FragmentBufferPool(fragmentSize = 1024, maxSpareBuffers = 2)
+        val cache = PooledByteLruCache(maxBytes = 2048)
+
+        val bufA = pool.acquire(1024)
+        val rawA = bufA.bytes
+        val bufB = pool.acquire(1024)
+        val bufC = pool.acquire(1024)
+
+        // Transfer cache ownership.
+        cache.putRetained("v|0", bufA)
+        cache.putRetained("v|1", bufB)
+        assertEquals(2048L, cache.currentBytes())
+
+        // Reader retains "v|0" before it gets evicted by "v|2".
+        val readerRef = cache.getRetained("v|0")!!
+        assertEquals(2, readerRef.refCount())
+        // Touch "v|1" so "v|0" becomes LRU and gets evicted when "v|2" is inserted.
+        val tmpB = cache.getRetained("v|1")!!
+        tmpB.release()
+        cache.putRetained("v|2", bufC)
+        assertFalse(cache.contains("v|0"))
+        // Must STILL not be recycled because readerRef holds 1 ref!
+        assertEquals(0, pool.spareCount())
+        assertEquals(1, readerRef.refCount())
+
+        // Once reader finishes, rawA recycles straight into pool.
+        readerRef.release()
+        assertEquals(1, pool.spareCount())
+        val reused = pool.acquire(1024)
+        assertTrue(reused.bytes === rawA)
+        reused.release()
+        cache.clear()
+        assertEquals(2, pool.spareCount()) // capped by maxSpareBuffers = 2
+    }
+
+    @Test
+    fun `HostHealthTracker pickPrefetchMirror stripes across healthy fast mirrors and skips slow or failed ones`() {
+        val tracker = HostHealthTracker()
+        val m1 = "https://s1.m1.com"
+        val m2 = "https://s1.m2.com"
+        val m3Slow = "https://s1.slow.com"
+        val m4Dead = "https://s1.dead.com"
+        val now = 200_000L
+
+        tracker.recordSuccess(m1, bytes = 2L * 1024 * 1024, durationMs = 400L) // 200 ms/MiB
+        tracker.recordSuccess(m2, bytes = 2L * 1024 * 1024, durationMs = 600L) // 300 ms/MiB (within 2x)
+        tracker.recordSuccess(m3Slow, bytes = 2L * 1024 * 1024, durationMs = 3000L) // 1500 ms/MiB (>2x!)
+        tracker.recordFailure(m4Dead, now)
+
+        val ordered = tracker.orderCandidates(listOf(m1, m2, m3Slow, m4Dead), now + 1000L)
+        assertEquals(m1, tracker.pickPrefetchMirror(ordered, prefetchOffset = 1, nowMs = now + 1000L))
+        assertEquals(m2, tracker.pickPrefetchMirror(ordered, prefetchOffset = 2, nowMs = now + 1000L))
+        assertEquals(m1, tracker.pickPrefetchMirror(ordered, prefetchOffset = 3, nowMs = now + 1000L))
+    }
+
+    @Test
+    fun `HydraxPure findMoovPrefixEnd locates faststart moov and ignores non-faststart or giant moov`() {
+        val ftyp = box("ftyp", ByteArray(16)) // 24B
+        val free = box("free", ByteArray(16)) // 24B
+        val moov = box("moov", ByteArray(64)) // 72B
+        val mdat = box("mdat", ByteArray(128))
+
+        val faststart = ProgressiveSegment.completed(ftyp + free + moov + mdat)
+        assertEquals(ftyp.size + free.size + moov.size, HydraxPure.findMoovPrefixEnd(faststart))
+
+        // Non-faststart (mdat before moov) -> null
+        val nonFaststart = ProgressiveSegment.completed(ftyp + mdat + moov)
+        assertNull(HydraxPure.findMoovPrefixEnd(nonFaststart))
+
+        // Oversized moov exceeding maxPrefixBytes -> null
+        assertNull(HydraxPure.findMoovPrefixEnd(faststart, maxPrefixBytes = 64))
+    }
+
+    @Test
+    fun `MemoryPressureGuard assess classifies NORMAL, ELEVATED, and CRITICAL heap ratios`() {
+        val maxMem = 1000L
+        assertEquals(MemoryPressureGuard.PressureLevel.NORMAL, MemoryPressureGuard.assess(maxMem, 500L)) // 50% free
+        assertEquals(MemoryPressureGuard.PressureLevel.NORMAL, MemoryPressureGuard.assess(maxMem, 780L)) // 22% free
+        assertEquals(MemoryPressureGuard.PressureLevel.ELEVATED, MemoryPressureGuard.assess(maxMem, 781L)) // 21.9% free
+        assertEquals(MemoryPressureGuard.PressureLevel.ELEVATED, MemoryPressureGuard.assess(maxMem, 860L)) // 14% free
+        assertEquals(MemoryPressureGuard.PressureLevel.CRITICAL, MemoryPressureGuard.assess(maxMem, 861L)) // 13.9% free
+        assertEquals(MemoryPressureGuard.PressureLevel.CRITICAL, MemoryPressureGuard.assess(maxMem, 1200L)) // clamped
+        assertEquals(MemoryPressureGuard.PressureLevel.NORMAL, MemoryPressureGuard.assess(0L, 0L))
+    }
+
+    @Test
+    fun `isTrickleStalled flags mid-stream throttled sockets while ignoring short warmups and near-EOF`() {
+        val expected = 2 * 1024 * 1024
+        // Too early (< 3.5s) -> never abort
+        assertFalse(isTrickleStalled(elapsedMs = 3_499L, bytesReadInAttempt = 1024L, totalRead = 1024, expectedLen = expected))
+        // Near EOF (<= 256 KiB left) -> let finish
+        assertFalse(isTrickleStalled(elapsedMs = 5_000L, bytesReadInAttempt = 1024L, totalRead = expected - 256 * 1024, expectedLen = expected))
+        // Throttled (< 96 KiB/s after >= 3.5s with > 256 KiB remaining) -> abort & failover!
+        assertTrue(isTrickleStalled(elapsedMs = 4_000L, bytesReadInAttempt = 100L * 1024L, totalRead = 100 * 1024, expectedLen = expected))
+        // Healthy (>= 96 KiB/s) -> keep downloading
+        assertFalse(isTrickleStalled(elapsedMs = 4_000L, bytesReadInAttempt = 512L * 1024L, totalRead = 512 * 1024, expectedLen = expected))
+    }
+
+    @Test
+    fun `ByteLruCache and PooledByteLruCache trimToMaxBytes shrink gracefully and recycle pooled buffers`() {
+        val byteCache = ByteLruCache(maxBytes = 300L)
+        byteCache.put("a", ByteArray(100))
+        byteCache.put("b", ByteArray(100))
+        byteCache.put("c", ByteArray(100))
+        assertEquals(300L, byteCache.currentBytes())
+        byteCache.trimToMaxBytes(150L)
+        assertEquals(100L, byteCache.currentBytes())
+        assertFalse(byteCache.contains("a"))
+        assertFalse(byteCache.contains("b"))
+        assertTrue(byteCache.contains("c"))
+
+        val pool = FragmentBufferPool(fragmentSize = 1024, maxSpareBuffers = 3)
+        val pooledCache = PooledByteLruCache(maxBytes = 3072L)
+        pooledCache.putRetained("k1", pool.acquire(1024))
+        pooledCache.putRetained("k2", pool.acquire(1024))
+        pooledCache.putRetained("k3", pool.acquire(1024))
+        assertEquals(0, pool.spareCount())
+
+        pooledCache.trimToMaxBytes(1024L)
+        assertEquals(1024L, pooledCache.currentBytes())
+        assertFalse(pooledCache.contains("k1"))
+        assertFalse(pooledCache.contains("k2"))
+        assertTrue(pooledCache.contains("k3"))
+        assertEquals(2, pool.spareCount())
     }
 }

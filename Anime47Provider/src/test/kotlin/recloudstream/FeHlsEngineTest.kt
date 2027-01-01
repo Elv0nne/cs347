@@ -90,21 +90,30 @@ class FeHlsEngineTest {
     @Test
     fun `computeFeMemoryProfile scales cache and per-segment limits safely for 32-bit Android TV 12`() {
         val low1gb = FeHlsPure.computeFeMemoryProfile(heapMb = 192L, cpuCores = 4)
-        assertEquals(12L * 1024 * 1024, low1gb.cacheMaxBytes)
+        assertEquals(14L * 1024 * 1024, low1gb.cacheMaxBytes)
         assertEquals(5 * 1024 * 1024, low1gb.maxCacheableSegBytes)
-        assertEquals(1, low1gb.prefetchDefault)
-        assertEquals(2, low1gb.prefetchMax)
+        assertEquals(2, low1gb.prefetchDefault)
+        assertEquals(3, low1gb.prefetchMax)
 
         val tv2gb = FeHlsPure.computeFeMemoryProfile(heapMb = 256L, cpuCores = 4)
-        assertEquals(18L * 1024 * 1024, tv2gb.cacheMaxBytes)
+        assertEquals(24L * 1024 * 1024, tv2gb.cacheMaxBytes)
         assertEquals(6 * 1024 * 1024, tv2gb.maxCacheableSegBytes)
         assertEquals(2, tv2gb.prefetchDefault)
-        assertEquals(3, tv2gb.prefetchMax)
+        assertEquals(4, tv2gb.prefetchMax)
+        assertEquals(3, tv2gb.prefetchThreads)
+
+        val mid3gb = FeHlsPure.computeFeMemoryProfile(heapMb = 384L, cpuCores = 4)
+        assertEquals(36L * 1024 * 1024, mid3gb.cacheMaxBytes)
+        assertEquals(8 * 1024 * 1024, mid3gb.maxCacheableSegBytes)
+        assertEquals(3, mid3gb.prefetchDefault)
+        assertEquals(5, mid3gb.prefetchMax)
 
         val high8gb = FeHlsPure.computeFeMemoryProfile(heapMb = 768L, cpuCores = 8)
-        assertEquals(44L * 1024 * 1024, high8gb.cacheMaxBytes)
+        assertEquals(56L * 1024 * 1024, high8gb.cacheMaxBytes)
         assertEquals(10 * 1024 * 1024, high8gb.maxCacheableSegBytes)
-        assertEquals(5, high8gb.prefetchMax)
+        assertEquals(4, high8gb.prefetchDefault)
+        assertEquals(6, high8gb.prefetchMax)
+        assertEquals(4, high8gb.prefetchThreads)
     }
 
     @Test
