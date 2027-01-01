@@ -33,11 +33,11 @@ android {
 }
 
 dependencies {
-       implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.7.3")
-       implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
+       implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
+       implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
        implementation("androidx.preference:preference-ktx:1.2.1")
-       implementation("androidx.appcompat:appcompat:1.6.1")
-       implementation("androidx.fragment:fragment-ktx:1.6.2")
+       implementation("androidx.appcompat:appcompat:1.7.1")
+       implementation("androidx.fragment:fragment-ktx:1.8.9")
 
        // Unit test cho các hàm logic thuần (vd. findMpegTsOffset) — xem
        // src/test/kotlin/recloudstream/Anime47ProviderTest.kt. Nếu Anime47Provider()
