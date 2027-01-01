@@ -4,7 +4,7 @@
 // build lại project. Hãy đối chiếu với repo mẫu (ví dụ CloudstreamExtensions) và điều
 // chỉnh version/dependency nếu cần.
 
-version = 22 // Uncapped extreme streaming: MemoryPressureGuard, 85% next-ep auto-preload, 0ms non-blocking FE start + single-flight .m3u8 + all-variant cache, DNS pre-resolve, mid-stream trickle abort
+version = 23 // Deep zero-latency seek & streaming: exact-goal Dekker wakeups, seek-first exclusive bandwidth gating, promoted-prefetch rescue hedging & dynamic trickle abort, TTFB sub-second hedging, FE bucketed zero-alloc buffer pool + dedicated playlist pool + redirect-safe URI rewrite, HY single-mirror hedge + non-faststart tail moov prefetch + preLoadNextLinks isolation, proactive /auth/refresh-token + ComponentCallbacks2 TV RAM trim
 
 cloudstream {
     // Mô tả hiển thị trong app CloudStream
@@ -29,6 +29,9 @@ cloudstream {
 android {
     defaultConfig {
         minSdk = 21
+    }
+    testOptions {
+        unitTests.isReturnDefaultValues = true
     }
 }
 

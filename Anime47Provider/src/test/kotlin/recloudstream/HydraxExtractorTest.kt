@@ -784,4 +784,178 @@ class HydraxExtractorTest {
         assertTrue(pooledCache.contains("k3"))
         assertEquals(2, pool.spareCount())
     }
+
+    // ===================== Round 6: Exact-goal wakeups, TTFB hedging, seek gating, tail moov =====================
+
+    @Test
+    fun `ProgressiveSegment exact-goal Dekker wakeup handles staggered multi-reader deep seeks without missed wakeups`() {
+        val total = 16 * 1024
+        val expected = ByteArray(total) { (it * 29 and 0xFF).toByte() }
+        val seg = ProgressiveSegment(total, isPrefetch = false)
+
+        val nearGoal = 1024
+        val deepGoal = 14 * 1024
+        val nearWoken = CountDownLatch(1)
+        val deepWoken = CountDownLatch(1)
+        val nearAvail = AtomicInteger(0)
+        val deepAvail = AtomicInteger(0)
+
+        val tNear = Thread {
+            nearAvail.set(seg.awaitAtLeast(nearGoal, 5_000L))
+            nearWoken.countDown()
+        }
+        val tDeep = Thread {
+            deepAvail.set(seg.awaitAtLeast(deepGoal, 5_000L))
+            deepWoken.countDown()
+        }
+        tNear.start()
+        tDeep.start()
+        Thread.sleep(25)
+
+        val dst = seg.data
+        var written = 0
+        while (written < total) {
+            val step = minOf(64, total - written)
+            System.arraycopy(expected, written, dst, written, step)
+            written += step
+            seg.advancePublished(written)
+            if (written == nearGoal) {
+                assertTrue("Near reader must wake immediately once 1 KiB arrives", nearWoken.await(2, TimeUnit.SECONDS))
+                assertTrue(nearAvail.get() >= nearGoal)
+                // Deep reader must still be waiting until 14 KiB arrives.
+                assertEquals(1L, deepWoken.count)
+            }
+        }
+        assertTrue(seg.markComplete())
+        assertTrue("Deep reader must wake cleanly once 14 KiB arrives", deepWoken.await(2, TimeUnit.SECONDS))
+        assertTrue(deepAvail.get() >= deepGoal)
+    }
+
+    @Test
+    fun `ProgressiveSegment promoteToUrgent returns true strictly once and records promotedAtMs`() {
+        val seg = ProgressiveSegment(1024, isPrefetch = true)
+        assertEquals(0L, seg.promotedAtMs)
+        assertTrue(seg.promoteToUrgent())
+        assertTrue(seg.promotedAtMs > 0L)
+        assertFalse("Second promotion must be idempotent", seg.promoteToUrgent())
+
+        val alreadyUrgent = ProgressiveSegment(1024, isPrefetch = false)
+        assertFalse("Non-prefetch segment must return false on promoteToUrgent", alreadyUrgent.promoteToUrgent())
+    }
+
+    @Test
+    fun `HostHealthTracker TTFB-aware sub-second hedging scales smoothly while preserving non-TTFB fallback`() {
+        val tracker = HostHealthTracker()
+        val fastCdn = "https://s1.fastcdn.com"
+        val medCdn = "https://s1.medcdn.com"
+        val slowCdn = "https://s1.slowcdn.com"
+        val legacyCdn = "https://s1.legacycdn.com"
+
+        // 100ms TTFB -> 3x = 300ms, clamped to sub-second floor 550ms!
+        tracker.recordSuccess(fastCdn, bytes = 2L * 1024 * 1024, durationMs = 500L, ttfbMs = 100L)
+        assertEquals(550L, tracker.computeHedgeDelayMs(fastCdn))
+
+        // 400ms TTFB -> 3x = 1200ms
+        tracker.recordSuccess(medCdn, bytes = 2L * 1024 * 1024, durationMs = 1200L, ttfbMs = 400L)
+        assertEquals(1200L, tracker.computeHedgeDelayMs(medCdn))
+
+        // 900ms TTFB -> 3x = 2700ms, clamped to 2200ms ceiling
+        tracker.recordSuccess(slowCdn, bytes = 2L * 1024 * 1024, durationMs = 3000L, ttfbMs = 900L)
+        assertEquals(2200L, tracker.computeHedgeDelayMs(slowCdn))
+
+        // 3-arg call without TTFB keeps throughput-derived [1200, 2500] ms behavior
+        tracker.recordSuccess(legacyCdn, bytes = 2L * 1024 * 1024, durationMs = 600L)
+        assertEquals(1200L, tracker.computeHedgeDelayMs(legacyCdn))
+    }
+
+    @Test
+    fun `HydraxPure shouldDeferLookaheadOnMiss grants exclusive bandwidth on seek jumps only`() {
+        val frag = HydraxPure.FRAGMENT_SIZE
+        // RAM cache hit -> never defer
+        assertFalse(HydraxPure.shouldDeferLookaheadOnMiss(isCacheHit = true, isSequentialStep = false, posInSeg = 0, fragmentSize = frag))
+        // Sequential continuation -> never defer
+        assertFalse(HydraxPure.shouldDeferLookaheadOnMiss(isCacheHit = false, isSequentialStep = true, posInSeg = 0, fragmentSize = frag))
+        // Uncached seek jump at start/middle -> defer lookahead for exclusive seek bandwidth!
+        assertTrue(HydraxPure.shouldDeferLookaheadOnMiss(isCacheHit = false, isSequentialStep = false, posInSeg = 0, fragmentSize = frag))
+        assertTrue(HydraxPure.shouldDeferLookaheadOnMiss(isCacheHit = false, isSequentialStep = false, posInSeg = (frag / 2).toInt(), fragmentSize = frag))
+        // Uncached seek landing inside final 25% of 2 MiB segment -> do NOT defer (needs next seg immediately!)
+        assertFalse(HydraxPure.shouldDeferLookaheadOnMiss(isCacheHit = false, isSequentialStep = false, posInSeg = ((frag * 3) / 4).toInt(), fragmentSize = frag))
+    }
+
+    @Test
+    fun `HydraxPure findNonFaststartMoovOffset locates tail moov beyond seg0 and ignores faststart or EOF mdat`() {
+        val ftyp = box("ftyp", ByteArray(16)) // 24B
+        val mdatSize = 10 * 1024 * 1024 // 10 MiB mdat
+        val declaredTotal = ftyp.size.toLong() + mdatSize.toLong() + 200_000L // 200 KiB tail moov
+        val mdatHdr = uint32BE(mdatSize) + "mdat".toByteArray(Charsets.US_ASCII) + ByteArray(64)
+        val nonFaststart = ProgressiveSegment.completed(ftyp + mdatHdr)
+        assertEquals(ftyp.size.toLong() + mdatSize.toLong(), HydraxPure.findNonFaststartMoovOffset(nonFaststart, declaredTotal))
+
+        // Faststart MP4 (moov before mdat) -> null
+        val faststart = ProgressiveSegment.completed(ftyp + box("moov", ByteArray(32)) + mdatHdr)
+        assertNull(HydraxPure.findNonFaststartMoovOffset(faststart, declaredTotal))
+
+        // mdat size 0 (extends to EOF) -> null
+        val mdatEof = ProgressiveSegment.completed(ftyp + uint32BE(0) + "mdat".toByteArray(Charsets.US_ASCII) + ByteArray(32))
+        assertNull(HydraxPure.findNonFaststartMoovOffset(mdatEof, declaredTotal))
+
+        // Tiny file <= 2 MiB -> null
+        assertNull(HydraxPure.findNonFaststartMoovOffset(nonFaststart, declaredTotalSize = HydraxPure.FRAGMENT_SIZE))
+    }
+
+    @Test
+    fun `MemoryPressureGuard classifies severe pressure and maps OS ComponentCallbacks2 trim levels`() {
+        assertFalse(MemoryPressureGuard.isSevereRatio(1000L, 900L)) // 10% free
+        assertFalse(MemoryPressureGuard.isSevereRatio(1000L, 910L)) // 9% free
+        assertTrue(MemoryPressureGuard.isSevereRatio(1000L, 911L))  // 8.9% free
+        assertFalse(MemoryPressureGuard.isSevereRatio(0L, 0L))
+
+        assertNull(MemoryPressureGuard.trimRatioForSystemLevel(5))       // TRIM_MEMORY_RUNNING_MODERATE
+        assertEquals(0.50, MemoryPressureGuard.trimRatioForSystemLevel(10)!!, 0.001) // RUNNING_LOW
+        assertEquals(0.25, MemoryPressureGuard.trimRatioForSystemLevel(15)!!, 0.001) // RUNNING_CRITICAL
+        assertEquals(0.50, MemoryPressureGuard.trimRatioForSystemLevel(20)!!, 0.001) // UI_HIDDEN
+        assertEquals(0.25, MemoryPressureGuard.trimRatioForSystemLevel(40)!!, 0.001) // BACKGROUND
+        assertEquals(0.0, MemoryPressureGuard.trimRatioForSystemLevel(80)!!, 0.001)  // COMPLETE
+    }
+
+    @Test
+    fun `HydraxPure detectCorrectTotalSize safely ignores corrupt box sizes under 8 bytes`() {
+        val ftyp = box("ftyp", ByteArray(16)) // 24B
+        // Corrupt box claiming size = 4 (< 8B ISO BMFF minimum)
+        val corrupt = uint32BE(4) + "free".toByteArray(Charsets.US_ASCII) + ByteArray(64)
+        val seg0 = ftyp + corrupt
+        assertNull(HydraxPure.detectCorrectTotalSize(10_000_000L, seg0))
+    }
+
+    @Test
+    fun `ProgressiveSegment copyToSink returns false safely after release without throwing`() {
+        val pool = FragmentBufferPool(fragmentSize = 1024, maxSpareBuffers = 2)
+        val seg = ProgressiveSegment(expectedLen = 1024, isPrefetch = false, bufferPool = pool)
+        val data = seg.data
+        for (i in 0 until 1024) data[i] = ((i * 3) and 0xFF).toByte()
+        seg.advancePublished(1024)
+        assertTrue(seg.markComplete())
+
+        val sink = okio.Buffer()
+        assertTrue(seg.copyToSink(100, 256, sink))
+        assertEquals(256L, sink.size)
+
+        seg.finishLoader()
+        assertEquals(1, pool.spareCount())
+        assertFalse(seg.copyToSink(100, 256, sink))
+    }
+
+    @Test
+    fun `HostHealthTracker bounds tracked hosts under high-cardinality CDN subdomains`() {
+        val tracker = HostHealthTracker()
+        for (i in 0 until 200) {
+            tracker.recordSuccess("https://s$i.example.com", bytes = 1_048_576L, durationMs = 200L + i, ttfbMs = 80L)
+        }
+        // Ordering still ranks fast known mirrors accurately after internal pruning
+        val fast = "https://fast-final.example.com"
+        val slow = "https://slow-final.example.com"
+        tracker.recordSuccess(fast, bytes = 2_097_152L, durationMs = 300L, ttfbMs = 60L)
+        tracker.recordSuccess(slow, bytes = 2_097_152L, durationMs = 4_000L, ttfbMs = 700L)
+        assertEquals(listOf(fast, slow), tracker.orderCandidates(listOf(slow, fast)))
+    }
 }

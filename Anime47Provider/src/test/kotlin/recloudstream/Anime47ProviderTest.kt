@@ -211,4 +211,48 @@ class Anime47ProviderTest {
         assertFalse(shouldPreloadNextEpisode(positionMs = 10_000L, durationMs = 0L))
         assertFalse(shouldPreloadNextEpisode(positionMs = -5_000L, durationMs = 1_440_000L))
     }
+
+    @Test
+    fun `computeTokenExpiryMs and shouldProactivelyRefreshToken handle fresh, near-expiry, expired, and unknown TTLs`() {
+        val now = 1_000_000L
+        assertEquals(0L, computeTokenExpiryMs(now, null))
+        assertEquals(0L, computeTokenExpiryMs(now, 0L))
+        assertEquals(0L, computeTokenExpiryMs(now, -30L))
+        assertEquals(now + 900_000L, computeTokenExpiryMs(now, 900L))
+
+        val expiresAt = now + 900_000L
+        // Unknown expiry (0L) never triggers proactive refresh
+        assertFalse(shouldProactivelyRefreshToken(now, 0L))
+        // Fresh token (> 90s remaining) does not refresh yet
+        assertFalse(shouldProactivelyRefreshToken(expiresAt - 90_001L, expiresAt))
+        // At exact 90s lead threshold -> triggers background proactive refresh
+        assertTrue(shouldProactivelyRefreshToken(expiresAt - 90_000L, expiresAt))
+        // Already expired -> triggers refresh
+        assertTrue(shouldProactivelyRefreshToken(expiresAt + 1_000L, expiresAt))
+    }
+
+    @Test
+    fun `shouldRefreshNextEpisodeSegment triggers at 94 percent for real episodes and ignores short clips`() {
+        // 24-minute episode (1,440,000 ms): 94% = 1,353,600 ms
+        assertFalse(shouldRefreshNextEpisodeSegment(positionMs = 1_353_599L, durationMs = 1_440_000L))
+        assertTrue(shouldRefreshNextEpisodeSegment(positionMs = 1_353_600L, durationMs = 1_440_000L))
+        assertTrue(shouldRefreshNextEpisodeSegment(positionMs = 1_400_000L, durationMs = 1_440_000L))
+
+        // Short clips (< 60s) or invalid inputs must never trigger
+        assertFalse(shouldRefreshNextEpisodeSegment(positionMs = 58_000L, durationMs = 59_999L))
+        assertFalse(shouldRefreshNextEpisodeSegment(positionMs = 0L, durationMs = 1_440_000L))
+        assertFalse(shouldRefreshNextEpisodeSegment(positionMs = 10_000L, durationMs = 0L))
+    }
+
+    @Test
+    fun `extractHostFast matches URI host across standard, port, userinfo, ipv6, and invalid URLs`() {
+        assertEquals("cdn2.nonprofitimgs.asia", extractHostFast("https://cdn2.nonprofitimgs.asia/img/seg0.png?a=1"))
+        assertEquals("127.0.0.1", extractHostFast("http://127.0.0.1:8080/m3u8/test"))
+        assertEquals("abysscdn.com", extractHostFast("https://abysscdn.com?v=abc"))
+        assertEquals("abysscdn.com", extractHostFast("https://abysscdn.com#frag"))
+        assertEquals("example.com", extractHostFast("https://user:pass@example.com:8443/path"))
+        assertEquals("[::1]", extractHostFast("http://[::1]:8080/path"))
+        assertNull(extractHostFast(""))
+        assertNull(extractHostFast("https:///no-host"))
+    }
 }
