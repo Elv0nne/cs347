@@ -4,7 +4,7 @@
 // build lại project. Hãy đối chiếu với repo mẫu (ví dụ CloudstreamExtensions) và điều
 // chỉnh version/dependency nếu cần.
 
-version = 18 // Fix FE fallback socket leak & short-body Content-Length, zero-copy cache-hit handoff, strict Base64/episode-id validation
+version = 20 // Comprehensive HY optimization (hedged urgent failover, throughput-normalized mirror ranking, lock-free streaming, free-box/giant-moov MP4 fixes) + FE HLS engine & homepage fixes
 
 cloudstream {
     // Mô tả hiển thị trong app CloudStream

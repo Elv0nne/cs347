@@ -144,4 +144,53 @@ class Anime47ProviderTest {
         assertNull(parseFirstEpisodeId("[abc]"))
         assertNull(parseFirstEpisodeId("[123abc]"))
     }
+
+    @Test
+    fun `resolveEpisodeCount suppresses Sub 0 and avoids false fallback when current_episode is 0`() {
+        assertEquals(12, resolveEpisodeCount("12", "24"))
+        assertEquals(1, resolveEpisodeCount("1", "00"))
+        assertEquals(5, resolveEpisodeCount("Tập 5", null))
+        assertEquals(13, resolveEpisodeCount(null, "13"))
+        assertEquals(24, resolveEpisodeCount("", "24"))
+        // Explicit 0 uploaded episodes must NOT render "Sub 0" or falsely show totalEpisodes.
+        assertNull(resolveEpisodeCount("0", "13"))
+        assertNull(resolveEpisodeCount("00", "1"))
+        assertNull(resolveEpisodeCount(null, "00"))
+        assertNull(resolveEpisodeCount("", "0"))
+        assertNull(resolveEpisodeCount(null, null))
+    }
+
+    @Test
+    fun `parseYear extracts release year from year field or ISO aired_from fallback`() {
+        assertEquals(2026, parseYear("2026", null))
+        assertEquals(2026, parseYear(null, "2026-10-10T17:00:00.000000Z"))
+        assertEquals(1987, parseYear("", "1987-03-13T17:00:00.000000Z"))
+        assertEquals(2025, parseYear(" 2025 ", "2024-01-01"))
+        assertNull(parseYear("999", null))
+        assertNull(parseYear("invalid", "unknown"))
+        assertNull(parseYear(null, null))
+    }
+
+    @Test
+    fun `parseStreamQuality maps numeric and text labels accurately`() {
+        assertEquals(1080, parseStreamQuality("1080p"))
+        assertEquals(720, parseStreamQuality("720p HD"))
+        assertEquals(480, parseStreamQuality("480p"))
+        assertEquals(2160, parseStreamQuality("4K"))
+        assertEquals(1080, parseStreamQuality("FHD"))
+        assertEquals(720, parseStreamQuality("HD"))
+        assertEquals(480, parseStreamQuality("SD"))
+        assertNull(parseStreamQuality(null))
+        assertNull(parseStreamQuality(""))
+    }
+
+    @Test
+    fun `normalizeShowStatus maps Ongoing and Completed while leaving Upcoming null`() {
+        assertEquals("ongoing", normalizeShowStatus("Ongoing"))
+        assertEquals("ongoing", normalizeShowStatus("Currently Airing"))
+        assertEquals("completed", normalizeShowStatus("Completed"))
+        assertEquals("completed", normalizeShowStatus("Finished Airing"))
+        assertNull(normalizeShowStatus("Upcoming"))
+        assertNull(normalizeShowStatus(null))
+    }
 }

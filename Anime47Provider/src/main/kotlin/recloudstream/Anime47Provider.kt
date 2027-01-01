@@ -12,11 +12,13 @@ import com.lagradost.cloudstream3.DubStatus
 import com.lagradost.cloudstream3.ErrorLoadingException
 import com.lagradost.cloudstream3.HomePageResponse
 import com.lagradost.cloudstream3.LoadResponse
+import com.lagradost.cloudstream3.LoadResponse.Companion.addTrailer
 import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.MainPageData
 import com.lagradost.cloudstream3.MainPageRequest
 import com.lagradost.cloudstream3.Score
 import com.lagradost.cloudstream3.SearchResponse
+import com.lagradost.cloudstream3.ShowStatus
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.TvType
 import com.lagradost.cloudstream3.addDubStatus
@@ -27,10 +29,12 @@ import com.lagradost.cloudstream3.newAnimeLoadResponse
 import com.lagradost.cloudstream3.newAnimeSearchResponse
 import com.lagradost.cloudstream3.newEpisode
 import com.lagradost.cloudstream3.newHomePageResponse
+import com.lagradost.cloudstream3.newSubtitleFile
 import com.lagradost.cloudstream3.WatchProgressListener
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
+import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -52,9 +56,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.ResponseBody
 import okhttp3.ResponseBody.Companion.toResponseBody
-import okio.Buffer
 import java.io.IOException
-import java.net.URL
 import java.net.URLEncoder
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
@@ -109,6 +111,50 @@ private val FIRST_INT_REGEX = Regex("\\d+")
 /** Pure helper: extracts the first integer (e.g. "12/24" -> 12, "Tập 5" -> 5). */
 internal fun firstIntOrNull(str: String?): Int? =
     str?.let { FIRST_INT_REGEX.find(it)?.value?.toIntOrNull() }
+
+/**
+ * Pure helper: resolves a displayable positive episode count for cards.
+ * - Never emits `0` (hides broken "Sub 0" badges).
+ * - If `currentEpisode` is explicitly `"0"` (0 episodes uploaded), returns `null` rather than
+ *   misleadingly falling back to `totalEpisodes`.
+ */
+internal fun resolveEpisodeCount(currentEpisode: String?, totalEpisodes: String?): Int? {
+    if (!currentEpisode.isNullOrBlank()) {
+        val cur = firstIntOrNull(currentEpisode)
+        return cur?.takeIf { it > 0 }
+    }
+    return firstIntOrNull(totalEpisodes)?.takeIf { it > 0 }
+}
+
+/** Pure helper: extracts a plausible 4-digit release year from `year` or ISO `aired_from`. */
+internal fun parseYear(year: String?, airedFrom: String?): Int? {
+    val direct = year?.trim()?.toIntOrNull()
+    if (direct != null && direct in 1900..2100) return direct
+    val fromIso = airedFrom?.trim()?.take(4)?.toIntOrNull()
+    return fromIso?.takeIf { it in 1900..2100 }
+}
+
+/** Pure helper: parses stream quality label (e.g. "1080p", "FHD", "720p", "HD") to height int, or null if unknown. */
+internal fun parseStreamQuality(quality: String?): Int? {
+    if (quality.isNullOrBlank()) return null
+    val lower = quality.trim().lowercase(Locale.ROOT)
+    val digits = firstIntOrNull(lower)
+    if (digits != null && digits >= 144) return digits
+    return when {
+        lower.contains("4k") || lower.contains("uhd") -> 2160
+        lower.contains("fhd") || lower.contains("full hd") -> 1080
+        lower.contains("hd") -> 720
+        lower.contains("sd") -> 480
+        else -> null
+    }
+}
+
+/** Pure helper: normalizes API status string to "ongoing", "completed", or null (leaves Upcoming null). */
+internal fun normalizeShowStatus(status: String?): String? = when (status?.trim()?.lowercase(Locale.ROOT)) {
+    "ongoing", "currently airing", "airing" -> "ongoing"
+    "completed", "finished", "finished airing" -> "completed"
+    else -> null
+}
 
 private const val TS_PACKET_SIZE = 188
 private const val TS_MIN_SYNC_LEN = TS_PACKET_SIZE * 3
@@ -508,10 +554,12 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
         }
 
     override val mainPage: List<MainPageData> = mainPageOf(
-        "/anime/filter?lang=vi&sort=latest" to "Anime Mới Cập Nhật",
-        "/anime/filter?lang=vi&sort=rating" to "Top Đánh Giá",
-        "/anime/filter?lang=vi&type=tv" to "Anime TV",
-        "/anime/filter?lang=vi&type=movie" to "Anime Movie"
+        "/home-page/latest-episode-posts?lang=vi" to "Anime Mới Cập Nhật",
+        "/home-page/trending-carousel?lang=vi" to "Đang Thịnh Hành",
+        "/sidebar/top-anime?lang=vi#week" to "Xem Nhiều Trong Tuần",
+        "/anime/filter?lang=vi&sort=views" to "Xem Nhiều Nhất",
+        "/anime/filter?lang=vi&type=tv&sort=views" to "Anime TV Nổi Bật",
+        "/anime/filter?lang=vi&type=movie&sort=views" to "Anime Movie Nổi Bật"
     )
 
     private val subtitleLanguageMap: Map<String, List<String>> = mapOf(
@@ -540,17 +588,24 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
         poster: String?,
         link: String,
         year: Int? = null,
-        episodesStr: String? = null
+        episodes: Int? = null
     ): SearchResponse {
-        val episodes: Int? = firstIntOrNull(episodesStr)
-
         return newAnimeSearchResponse(title, link, TvType.Anime) {
             this.posterUrl = fixUrl(poster)
             this.year = year
-            if (episodes != null) {
+            if (episodes != null && episodes > 0) {
                 addDubStatus(DubStatus.Subbed, episodes)
             }
         }
+    }
+
+    private fun postToSearchResponse(post: Post): SearchResponse? {
+        val link = fixUrl(post.link) ?: return null
+        val title = post.title?.takeIf { it.isNotBlank() } ?: return null
+        val poster = post.poster ?: post.image ?: post.posterUrl
+        val year = parseYear(post.year, post.aired_from)
+        val epCount = resolveEpisodeCount(post.current_episode, post.episodes ?: post.totalEpisodes)
+        return createSearchResponse(title, poster, link, year, epCount)
     }
 
     private fun toTvType(detail: DetailPost): TvType {
@@ -820,28 +875,61 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
         page: Int,
         request: MainPageRequest
     ): HomePageResponse {
-        val url = "${apiBase()}${request.data}&page=$page"
-
-        // HIỆU NĂNG: trước đây "triggerDailyCheckinOnce()" được await() TUẦN TỰ trước
-        // khi bắt đầu fetch nội dung trang chủ — dù bản thân hàm này đã "best effort"
-        // (nuốt mọi lỗi bên trong), việc await() nó vẫn cộng dồn thêm độ trễ round-trip
-        // mạng thật sự vào thời gian mở app lần đầu, trong khi điểm danh không có quan hệ
-        // phụ thuộc dữ liệu nào với việc tải danh sách phim. launch() trên backgroundScope
-        // (không phải coroutineScope{} lồng vào đây) để nó thực sự chạy độc lập, không
-        // khiến getMainPage() phải chờ nó xong mới trả kết quả cho người dùng.
+        // HIỆU NĂNG: chạy điểm danh độc lập trên backgroundScope, không block trang chủ.
         backgroundScope.launch { triggerDailyCheckinOnce() }
 
-        // SỬA LỖI: trước đây MỌI exception (kể cả lỗi mạng thật sự: timeout, mất kết
-        // nối, DNS lỗi...) đều bị nuốt thành "response = null", rồi bên dưới báo nhầm
-        // là "Cấu trúc dữ liệu đã thay đổi hoặc tài khoản chưa kích hoạt" — làm người
-        // dùng/nhà phát triển hiểu sai nguyên nhân thật (vd. tưởng server đổi API trong
-        // khi chỉ là mất mạng tạm thời) và không có cách nào phân biệt hai trường hợp.
-        // Chỉ nuốt lỗi parse/dữ liệu (không phải lỗi mạng) ở đây; để lỗi mạng (IOException
-        // và các lỗi không phải do parse) thoát ra ngoài với thông tin gốc. Dùng
-        // catchNonCancellation() để không nuốt nhầm tín hiệu hủy coroutine (xem ghi chú
-        // tại khai báo hàm này).
-        val response: ApiFilterResponse? = try {
-            fetchApi(url)
+        val rawPath = request.data
+        val cleanPath = rawPath.substringBefore('#')
+        val fragment = rawPath.substringAfter('#', "")
+        val isPaginatedFilter = cleanPath.startsWith("/anime/filter")
+
+        // Các mục trang chủ cố định (/home-page/*, /sidebar/top-anime) không hỗ trợ phân trang.
+        if (!isPaginatedFilter && page > 1) {
+            return newHomePageResponse(request.name, emptyList(), false)
+        }
+
+        val url = if (isPaginatedFilter) {
+            "${apiBase()}$cleanPath&page=$page"
+        } else {
+            "${apiBase()}$cleanPath"
+        }
+
+        val (posts, hasNext) = try {
+            when {
+                cleanPath.startsWith("/home-page/trending-carousel") -> {
+                    val arr: Array<Post> = fetchApi(url)
+                    arr.toList() to false
+                }
+                cleanPath.startsWith("/home-page/") -> {
+                    val resp: ApiHomeListResponse = fetchApi(url)
+                    (resp.data ?: emptyList()) to false
+                }
+                cleanPath.startsWith("/sidebar/top-anime") -> {
+                    val resp: ApiTopAnimeResponse = fetchApi(url)
+                    val list = when (fragment) {
+                        "day" -> resp.day
+                        "month" -> resp.month
+                        "year" -> resp.year
+                        "all" -> resp.all
+                        else -> resp.week
+                    } ?: resp.day ?: resp.all ?: emptyList()
+                    list to false
+                }
+                else -> {
+                    val resp: ApiFilterResponse = fetchApi(url)
+                    val data = resp.data
+                        ?: throw ErrorLoadingException("Cấu trúc dữ liệu trang chủ đã thay đổi hoặc tài khoản chưa kích hoạt.")
+                    val list = data.posts
+                        ?: throw ErrorLoadingException("Cấu trúc dữ liệu trang chủ đã thay đổi hoặc tài khoản chưa kích hoạt.")
+                    val pag = data.pagination
+                    val next = if (pag != null && pag.current_page != null && pag.last_page != null) {
+                        pag.current_page < pag.last_page
+                    } else {
+                        list.size >= 24
+                    }
+                    list to next
+                }
+            }
         } catch (e: ErrorLoadingException) {
             throw e
         } catch (e: IOException) {
@@ -849,17 +937,9 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            // Lỗi parse JSON hoặc cấu trúc dữ liệu bất ngờ: coi như response rỗng,
-            // xử lý tiếp bên dưới với thông báo phù hợp.
-            null
+            throw ErrorLoadingException("Cấu trúc dữ liệu trang chủ đã thay đổi hoặc tài khoản chưa kích hoạt.")
         }
 
-        val posts = response?.data?.posts
-            ?: throw ErrorLoadingException("Cấu trúc dữ liệu trang chủ đã thay đổi hoặc tài khoản chưa kích hoạt.")
-
-        // CHẨN ĐOÁN "trang trắng": trước đây nếu API trả về danh sách rỗng (thường do chưa
-        // đăng nhập, sai domain API, hoặc server đổi tham số lọc) thì app hiện trang trắng
-        // KHÔNG có lỗi, không biết nguyên nhân. Báo lỗi rõ ràng để người dùng thấy ngay.
         if (posts.isEmpty()) {
             throw ErrorLoadingException(
                 "Máy chủ Anime47 trả về danh sách rỗng (url=$url). " +
@@ -867,22 +947,13 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
             )
         }
 
-        val items = posts.mapNotNull { post ->
-            val link = fixUrl(post.link) ?: return@mapNotNull null
-            createSearchResponse(
-                post.title ?: return@mapNotNull null,
-                post.poster,
-                link,
-                post.year?.toIntOrNull(),
-                post.current_episode ?: post.episodes
-            )
-        }
+        val items = posts.mapNotNull { postToSearchResponse(it) }
 
         if (items.isEmpty()) {
             throw ErrorLoadingException("Có ${posts.size} mục nhưng không đọc được mục nào (thiếu title/link). Cấu trúc API có thể đã đổi.")
         }
 
-        return newHomePageResponse(request.name, items, items.size >= 24)
+        return newHomePageResponse(request.name, items, hasNext)
     }
 
     override suspend fun search(query: String): List<SearchResponse> {
@@ -914,7 +985,7 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
                 item.image,
                 link,
                 null,
-                item.current_episode ?: item.episodes
+                resolveEpisodeCount(item.current_episode, item.episodes)
             )
         }
     }
@@ -969,17 +1040,26 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
                 Triple(infoTask.await(), episodesTask.await(), recsTask.await())
             }
 
-            val detail = infoResponse?.data ?: throw IOException("Data is null")
+            val detail = infoResponse.data
 
             val title = detail.title ?: "Unknown Title"
             val posterUrl = fixUrl(detail.poster)
+            val backgroundPosterUrl = fixUrl(detail.cover)
             val plot = detail.description
             val tags = detail.genres
                 ?.mapNotNull { it.name }
                 ?.filter { it.isNotBlank() }
-            val year = detail.year?.toIntOrNull()
+            val year = parseYear(detail.year, detail.aired_from)
             val tvType = toTvType(detail)
+            val showStatus = when (normalizeShowStatus(detail.status)) {
+                "ongoing" -> ShowStatus.Ongoing
+                "completed" -> ShowStatus.Completed
+                else -> null
+            }
             val score = detail.score?.toString()?.let { Score.from10(it) }
+            val trailerUrls = detail.videos
+                ?.mapNotNull { it.url?.takeIf(String::isNotBlank) }
+                ?.distinct()
 
             val actors = detail.characters?.mapNotNull { character ->
                 val name = character.name ?: return@mapNotNull null
@@ -989,26 +1069,22 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
                 )
             }
 
-            val episodeItems = episodeResponse?.teams
-                ?.flatMap { it.groups }
-                ?.flatMap { it.episodes }
-                ?.filter { it.number != null }
+            val episodeItems = episodeResponse.teams
+                .flatMap { it.groups }
+                .flatMap { it.episodes }
+                .filter { it.number != null }
 
-            val episodes = if (episodeItems != null) {
-                episodeItems
-                    .groupBy { it.number!! }
-                    .map { (number, items) ->
-                        val ids = items.map { it.id }.distinct()
-                        val data = ids.joinToString(prefix = "[", postfix = "]")
-                        newEpisode(data) {
-                            this.name = "Tập $number"
-                            this.episode = number
-                        }
+            val episodes = episodeItems
+                .groupBy { it.number!! }
+                .map { (number, items) ->
+                    val ids = items.map { it.id }.distinct()
+                    val data = ids.joinToString(prefix = "[", postfix = "]")
+                    newEpisode(data) {
+                        this.name = "Tập $number"
+                        this.episode = number
                     }
-                    .sortedBy { it.episode }
-            } else {
-                emptyList()
-            }
+                }
+                .sortedBy { it.episode }
 
             val recommendations = recsResponse?.data?.mapNotNull { item ->
                 val link = fixUrl(item.link) ?: return@mapNotNull null
@@ -1016,20 +1092,25 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
                     item.title ?: "",
                     item.poster,
                     link,
-                    item.year?.toIntOrNull(),
-                    item.current_episode ?: item.episodes
+                    parseYear(item.year, item.aired_from),
+                    resolveEpisodeCount(item.current_episode, item.episodes)
                 )
             }
 
             return newAnimeLoadResponse(title, url, tvType) {
                 this.posterUrl = posterUrl
+                this.backgroundPosterUrl = backgroundPosterUrl
                 this.plot = plot
                 this.tags = tags
                 this.year = year
+                this.showStatus = showStatus
                 this.score = score
                 this.actors = actors
                 this.recommendations = recommendations
                 this.episodes = mutableMapOf(DubStatus.Subbed to episodes)
+                if (!trailerUrls.isNullOrEmpty()) {
+                    addTrailer(trailerUrls)
+                }
             }
         } catch (e: ErrorLoadingException) {
             // SỬA LỖI: ErrorLoadingException do fetchApi() ném ra khi phát hiện cần
@@ -1181,11 +1262,11 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
             return false
         }
 
-        fun forwardSubtitles() {
+        suspend fun forwardSubtitles() {
             stream.subtitles?.forEach { subtitle ->
                 val file = subtitle.file
                 if (!file.isNullOrBlank() && seenSubtitles.add(file)) {
-                    subtitleCallback(SubtitleFile(mapSubtitleLabel(subtitle.label ?: "Vietnamese"), file))
+                    subtitleCallback(newSubtitleFile(mapSubtitleLabel(subtitle.label ?: "Vietnamese"), file))
                 }
             }
         }
@@ -1219,29 +1300,30 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
             return hyLoaded
         }
 
-        // Chấp nhận mọi server có URL hợp lệ (FE, HY, hoặc bất kỳ server nào khác),
-        // thay vì chỉ giới hạn ở "FE"/jwplayer.
-        logD(TAG) { "loadSingleStream: server=${stream.server_name} nhận diện là FE/khác (không phải HY), xử lý như m3u8 trực tiếp" }
+        // External iframe embeds (Google Drive, YouTube, etc.) delegate to CloudStream's extractors
+        // instead of failing as invalid M3U8 playlists.
+        val isExternalEmbed = url.contains("drive.google.com", ignoreCase = true) ||
+            url.contains("youtube.com", ignoreCase = true) ||
+            url.contains("youtu.be", ignoreCase = true)
+        if (isExternalEmbed) {
+            val extracted = catchNonCancellation({
+                loadExtractor(url, referer, subtitleCallback, callback)
+            }, onError = { e ->
+                logW(TAG) { "loadSingleStream: server=${stream.server_name} external extractor lỗi: ${e.message}" }
+                false
+            })
+            if (extracted) loaded.set(true)
+            forwardSubtitles()
+            return extracted
+        }
 
-        // SỬA LỖI (root cause thật sự — đã xác nhận qua nhiều vòng chẩn đoán): trên
-        // trình duyệt web, tập phim này phát FE bình thường; qua app lại nhận về ảnh
-        // PNG THẬT hợp lệ (không phải trang chặn Cloudflare, không phải segment TS giả
-        // trang — đã loại trừ cả 2 khả năng bằng log chẩn đoán chi tiết) thay vì segment
-        // video mỗi khi tải segment từ CDN "nonprofit.asia". Khác biệt mấu chốt giữa
-        // trình duyệt và app: trình duyệt TỰ ĐỘNG giữ và gửi lại cookie session (thường
-        // do Cloudflare hoặc chính CDN set ở lần request m3u8/embed đầu tiên) cho mọi
-        // request segment tiếp theo, kể cả sang domain CDN khác (nonprofit.asia) nếu
-        // cookie đó có domain/scope phù hợp. Ngược lại, OkHttpClient dùng bởi
-        // getVideoInterceptor() (chạy trong pipeline ExoPlayer) là MỘT INSTANCE HOÀN
-        // TOÀN KHÁC với client nội bộ của app.get() — không chia sẻ CookieJar, nên
-        // cookie nhận được ở bước preflight bên dưới không bao giờ tới được request
-        // segment thật của player. CDN thiếu cookie hợp lệ coi đây là truy cập
-        // hotlink/không hợp lệ và trả về ảnh placeholder (PNG thật, hợp lệ, nhưng không
-        // phải nội dung media) thay vì segment thật. Sửa: đọc header Set-Cookie từ
-        // chính response preflight (m3u8 gốc) và gắn thủ công vào header "Cookie" của
-        // ExtractorLink, để cookie được gửi kèm dưới dạng header tĩnh cho MỌI request
-        // tiếp theo của player (bao gồm cả request tới domain CDN segment khác), bất kể
-        // OkHttpClient nào xử lý request đó.
+        // Direct MP4 streams bypass HLS preflight cleanly.
+        val isDirectMp4 = url.substringBefore('?').endsWith(".mp4", ignoreCase = true)
+        val parsedQuality = parseStreamQuality(stream.quality) ?: Qualities.Unknown.value
+
+        // Chấp nhận mọi server có URL hợp lệ (FE, Backup, ...).
+        logD(TAG) { "loadSingleStream: server=${stream.server_name} nhận diện là FE/khác (mp4=$isDirectMp4 quality=$parsedQuality)" }
+
         var cookieHeader: String? = null
 
         val headers = mutableMapOf(
@@ -1252,36 +1334,18 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
             "sec-ch-ua-platform" to "\"Android\""
         )
 
-        if (url.contains("vlogphim.net")) {
-            headers["Origin"] = referer
-            headers["authority"] = runCatching { URL(url).host }.getOrDefault("pl.vlogphim.net")
-            logD(TAG) { "loadSingleStream: server=${stream.server_name} nhận diện url vlogphim.net, thêm header Origin/authority" }
+        if (url.contains("vlogphim.net", ignoreCase = true)) {
+            // RFC 6454 Origin must NOT have a trailing slash; OkHttp sets Host/:authority automatically.
+            headers["Origin"] = mainUrl.trimEnd('/')
+            logD(TAG) { "loadSingleStream: server=${stream.server_name} nhận diện url vlogphim.net, thêm Origin=${headers["Origin"]}" }
         }
 
-        logD(TAG) { "loadSingleStream: server=${stream.server_name} headers cuối cùng: $headers" }
-
-        // CHẨN ĐOÁN (log thực tế cho thấy ExoPlayer báo "Cannot find sync byte. Most
-        // likely not a Transport Stream" khi phát link FE/vlogphim.net — tức nội dung
-        // server trả về không phải .m3u8/TS thật như code đang giả định qua
-        // ExtractorLinkType.M3U8, nhưng lỗi này chỉ lộ ra bên trong ExoPlayer, ngoài
-        // tầm với của log provider). Gọi thử GET trước khi giao link cho player, chỉ
-        // đọc phần đầu response (không tải hết file/segment lớn) để log HTTP code,
-        // Content-Type, và vài trăm ký tự/byte đầu — đủ để biết url thật sự trả về gì
-        // (m3u8 thật, JSON, HTML lỗi, hay định dạng khác) mà KHÔNG đổi hành vi callback
-        // hiện tại (vẫn gửi link như cũ dù preflight thất bại, vì chưa rõ format thật
-        // để tự ý xử lý khác).
-        // HIỆU NĂNG: trước đây "preflight.text" đọc TOÀN BỘ body response (m3u8 master
-        // playlist có thể dài, đặc biệt phim nhiều tập/nhiều bitrate liệt kê hết trong 1
-        // file) chỉ để lấy 200 ký tự đầu tiên cho mục đích debug/log. Với mục tiêu thật
-        // sự của preflight là lấy header Set-Cookie (không phụ thuộc body), việc buộc
-        // toàn bộ body phải tải xong trước khi loadLinks() có thể tiếp tục xử lý server
-        // tiếp theo/trả kết quả là chi phí mạng + độ trễ hoàn toàn không cần thiết. Đọc
-        // header trước, chỉ lấy 1 đoạn nhỏ ĐẦU body (đủ để chẩn đoán "#EXTM3U" hay
-        // không) qua peek() không tiêu thụ toàn bộ stream, rồi đóng response ngay -
-        // không có lý do gì để giữ kết nối mở/đọc hết phần còn lại của playlist.
+        // Preflight FE playlist once: captures Set-Cookie AND caches + pre-warms the .m3u8 playlist
+        // & first segment(s) in FeHlsEngine so ExoPlayer starts with 0ms playlist RTT and stripped seg[0].
         cookieHeader = feCookieGet(url)
         var preflightOk = false
-        if (cookieHeader == null) catchNonCancellation({
+        var preflightPlaylistText: String? = null
+        if (!isDirectMp4 && cookieHeader == null) catchNonCancellation({
             val preflight = app.get(
                 url,
                 headers = headers,
@@ -1289,36 +1353,27 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
                 timeout = 6
             )
             preflight.okhttpResponse.use { okResp ->
-                if (Log.isLoggable(TAG, Log.DEBUG)) {
-                    val contentType = okResp.header("Content-Type")
-                    val bodyPreview = runCatching {
-                        val body = okResp.body
-                        val peeked = body.source().peek()
-                        val previewBuffer = Buffer()
-                        var read = 0L
-                        while (read < 200L) {
-                            val n = peeked.read(previewBuffer, 200L - read)
-                            if (n == -1L) break
-                            read += n
-                        }
-                        peeked.close()
-                        runCatching { previewBuffer.readString(Charsets.UTF_8) }
-                            .getOrDefault("<không decode được UTF-8, có thể là binary>")
-                    }.getOrDefault("<không đọc được dạng text, có thể là binary>")
-                    Log.d(TAG, "loadSingleStream: server=${stream.server_name} PREFLIGHT url=$url -> HTTP code=${okResp.code} Content-Type=$contentType, 200 ký tự đầu: $bodyPreview")
-                    if (!bodyPreview.trimStart().startsWith("#EXTM3U")) {
-                        logW(TAG) { "loadSingleStream: server=${stream.server_name} PREFLIGHT CẢNH BÁO - response KHÔNG bắt đầu bằng '#EXTM3U'" }
-                    }
-                }
-
+                val contentType = okResp.header("Content-Type") ?: ""
                 val setCookies = runCatching {
                     okResp.headers.values("Set-Cookie")
                 }.getOrDefault(emptyList())
                 if (setCookies.isNotEmpty()) {
                     cookieHeader = setCookies.joinToString("; ") { it.substringBefore(";") }
                     logD(TAG) { "loadSingleStream: server=${stream.server_name} nhận ${setCookies.size} Set-Cookie" }
-                } else {
-                    logD(TAG) { "loadSingleStream: server=${stream.server_name} preflight KHÔNG có Set-Cookie" }
+                }
+                if (okResp.isSuccessful) {
+                    val declaredLen = okResp.body.contentLength()
+                    if (declaredLen <= 512L * 1024L) {
+                        val candidate = runCatching {
+                            val src = okResp.body.source()
+                            if (src.request(512L * 1024L + 1L)) null else src.readUtf8()
+                        }.getOrNull()
+                        if (candidate != null && candidate.trimStart().startsWith("#EXTM3U")) {
+                            preflightPlaylistText = candidate
+                        } else if (Log.isLoggable(TAG, Log.DEBUG) && candidate != null) {
+                            logW(TAG) { "loadSingleStream: server=${stream.server_name} PREFLIGHT không bắt đầu bằng '#EXTM3U' (ct=$contentType)" }
+                        }
+                    }
                 }
                 preflightOk = true
             }
@@ -1330,29 +1385,27 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
         val resolvedCookie = cookieHeader
         if (!resolvedCookie.isNullOrEmpty()) {
             headers["Cookie"] = resolvedCookie
-            logD(TAG) { "loadSingleStream: server=${stream.server_name} đã gắn header Cookie vào headers cuối cùng gửi cho player: $resolvedCookie" }
         }
 
-        // SỬA LỖI (structured concurrency + thiếu log lỗi FE): trước đây đoạn này
-        // không có try/catch riêng, nên nếu newExtractorLink()/callback() ném lỗi, nó
-        // bay thẳng lên catchNonCancellation() ở loadEpisodeStreams() và bị gộp chung
-        // vào log "episodeId=... LỖI", không biết được cụ thể server FE nào là thủ
-        // phạm (đặc biệt hại khi 1 episode có nhiều server chạy song song). Bọc riêng
-        // bằng catchNonCancellation() giống nhánh HY để log rõ server + giữ nguyên tín
-        // hiệu hủy (timeout/sibling lỗi) thay vì nuốt mất.
+        // Kick off background variant playlist & segment 0 warm-up while ExoPlayer initializes.
+        preflightPlaylistText?.let { playlistText ->
+            FeHlsEngine.warmUpFromPlaylist(url, playlistText, headers)
+        }
+
         val feLoaded = catchNonCancellation({
-            val link = newExtractorLink(name, stream.server_name ?: name, url, ExtractorLinkType.M3U8) {
+            val linkType = if (isDirectMp4) ExtractorLinkType.VIDEO else ExtractorLinkType.M3U8
+            val link = newExtractorLink(name, stream.server_name ?: name, url, linkType) {
                 this.referer = referer
                 this.headers = headers
-                this.quality = Qualities.Unknown.value
+                this.quality = parsedQuality
             }
 
-            logD(TAG) { "loadSingleStream: server=${stream.server_name} link M3U8 trực tiếp, gửi callback" }
+            logD(TAG) { "loadSingleStream: server=${stream.server_name} link $linkType, gửi callback" }
             callback(link)
             true
         }, onError = { e ->
             Log.e(TAG, "loadSingleStream: server=${stream.server_name} FE LỖI: ${e.message}", e)
-            false // bỏ qua lỗi riêng của server FE này, không chặn các server khác
+            false
         })
 
         if (feLoaded) loaded.set(true)
@@ -1396,42 +1449,34 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
             // đúng theo Host thật) trước khi cho request đi tiếp.
             val requestHost = request.url.host
             val authorityHeader = request.header("authority")
-            if (authorityHeader != null && !authorityHeader.equals(requestHost, ignoreCase = true)) {
-                logD(TAG) { "getVideoInterceptor: request tới host=$requestHost nhưng header 'authority' đang trỏ sai sang '$authorityHeader' -> loại bỏ header authority/Origin lệch domain" }
+            val originHeader = request.header("Origin")
+            val isNonprofit = FeHlsPure.isNonprofitCdnUrl(request.url.toString())
+            if ((authorityHeader != null && !authorityHeader.equals(requestHost, ignoreCase = true)) ||
+                (isNonprofit && originHeader != null)
+            ) {
+                logD(TAG) { "getVideoInterceptor: dọn header authority/Origin lệch domain cho host=$requestHost" }
                 request = request.newBuilder()
                     .removeHeader("authority")
                     .removeHeader("Origin")
                     .build()
             }
 
-            // SỬA LỖI (root cause thật sự: TLS/HTTP fingerprinting, không phải thiếu
-            // header): đã xác nhận qua so sánh request headers thực tế — request app gửi
-            // tới nonprofit.asia đã KHỚP HOÀN TOÀN với request trình duyệt thật (kể cả
-            // Sec-Fetch-*, Referer, Range, User-Agent), nhưng vẫn nhận về ảnh PNG "mồi
-            // nhử" cho MỘT SỐ video cụ thể (đã xác nhận: cùng URL segment, web phát được
-            // bình thường, app vẫn lỗi). Vì mọi header HTTP đã khớp mà kết quả vẫn khác
-            // nhau, khác biệt còn lại nằm ở tầng THẤP HƠN header — nhiều khả năng là
-            // TLS/JA3 hoặc HTTP/2 fingerprint: OkHttp (client HTTP thuần app đang dùng)
-            // có "chữ ký" bắt tay TLS khác hẳn trình duyệt thật dù header giống hệt, và
-            // CDN chống hotlink hiện đại có thể soi đúng điểm này để quyết định trả nội
-            // dung thật hay ảnh giả.
-            //
-            // LƯU Ý KỸ THUẬT: CloudflareKiller.intercept(chain) đọc request từ CHÍNH
-            // chain được truyền vào, không biết tới biến "request" cục bộ đã được dọn
-            // header authority/Origin ở trên — vì OkHttp Interceptor.Chain không cho
-            // "thay" request đang giữ trừ khi gọi chain.proceed(request) trực tiếp. Do
-            // đó KHÔNG gọi interceptor.intercept(chain) ngay từ đầu (sẽ mất phần dọn
-            // header đã làm). Thay vào đó: luôn proceed bằng request đã dọn header như
-            // cũ trước; chỉ khi response cho nonprofit.asia trông giống "ảnh giả" (PNG
-            // hợp lệ nhưng không phải segment thật — xem đoạn phát hiện bên dưới) mới
-            // fallback sang app.get(..., interceptor = interceptor) qua CloudflareKiller
-            // (WebView thật, mang đúng TLS/HTTP fingerprint trình duyệt) để thử lấy lại
-            // đúng nội dung, giữ request gốc + response gốc làm phương án cuối nếu
-            // fallback cũng thất bại.
-            // THEO DÕI ỔN ĐỊNH DÀI HẠN: mốc thời gian bắt đầu để đo processingMs cho riêng
-            // phần xử lý CDN nonprofit.asia bên dưới (không tính thời gian chain.proceed()
-            // gốc, vì đó là thời gian mạng thật ngoài tầm kiểm soát của interceptor này) —
-            // xem StreamHealthStats.maybeLogSummary().
+            // 1. Zero-RTT RAM cache hit for preflighted/pre-warmed .m3u8 playlists.
+            FeHlsEngine.getCachedPlaylistResponse(request)?.let { cachedPlaylistResp ->
+                StreamHealthStats.segmentsSeen.incrementAndGet()
+                return@Interceptor cachedPlaylistResp
+            }
+
+            // 2. Accelerated FE HLS segment path: RAM cache hit (instant seek), progressive in-flight
+            // prefetch join, or urgent progressive streaming with parallel lookahead + cancel-on-seek.
+            if (isNonprofit) {
+                FeHlsEngine.serveSegmentOrNull(request)?.let { acceleratedResp ->
+                    StreamHealthStats.segmentsSeen.incrementAndGet()
+                    StreamHealthStats.maybeLogSummary(TAG)
+                    return@Interceptor acceleratedResp
+                }
+            }
+
             val interceptorStartMs = System.currentTimeMillis()
             StreamHealthStats.segmentsSeen.incrementAndGet()
 
@@ -1470,66 +1515,38 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
             // khỏi khối xử lý "fix" bên dưới (vẫn chỉ chạy cho nonprofit.asia như cũ).
             logD(TAG) { "getVideoInterceptor: request qua đây -> host=${request.url.host} path=${request.url.encodedPath} HTTP code=${response.code} Content-Type=${response.header("Content-Type")}" }
 
-            // CHẨN ĐOÁN (nội dung thật của playlist): log ở trên chỉ cho biết HTTP code
-            // và Content-Type từ HEADER — không đảm bảo BODY thật sự là m3u8 hợp lệ. Log
-            // thực tế cho thấy ExoPlayer báo "ERROR_CODE_PARSING_CONTAINER_MALFORMED" +
-            // "Lỗi mã hóa" ngay sau khi tải xong 1 sub-playlist "/m3u8/<hash>/<token2>"
-            // (token khác với sub-playlist đầu tiên đã load OK trước đó — nhiều khả năng
-            // là bitrate/resolution thứ 2 trong danh sách adaptive), dù response header
-            // vẫn báo 200 + đúng Content-Type. Peek (đọc không tiêu thụ, không ảnh hưởng
-            // luồng dữ liệu ExoPlayer sẽ đọc sau) một đoạn ngắn ở đầu body để xem nội
-            // dung thật — phân biệt được các case: m3u8 hợp lệ thật (bắt đầu #EXTM3U),
-            // trang lỗi/HTML, JSON báo lỗi từ CDN, hoặc body rỗng/mã hoá lạ.
-            if (Log.isLoggable(TAG, Log.DEBUG)) {
-                val contentType = response.header("Content-Type") ?: ""
-                if (contentType.contains("mpegurl", ignoreCase = true) || requestUrl.contains("/m3u8/")) {
-                    val previewBody = response.body
-                    if (previewBody != null) {
-                        try {
-                            val peekedSource = previewBody.source().peek()
-                            val previewBuffer = Buffer()
-                            peekedSource.read(previewBuffer, 300L)
-                            val previewText = runCatching { previewBuffer.readString(Charsets.UTF_8) }
-                                .getOrDefault("<không decode được UTF-8, có thể là binary>")
-                            Log.d(TAG, "getVideoInterceptor: url=$requestUrl NỘI DUNG playlist (300 ký tự đầu): $previewText")
-                        } catch (e: Exception) {
-                            logW(TAG) { "getVideoInterceptor: url=$requestUrl không peek được nội dung body: ${e.message}" }
+            // Index any non-cached media playlist (.m3u8) passing through so adaptive bitrate
+            // switches also get full ordered lookahead prefetch and cancel-on-seek.
+            val contentType = response.header("Content-Type") ?: ""
+            if (response.isSuccessful &&
+                (contentType.contains("mpegurl", ignoreCase = true) || requestUrl.contains("/m3u8/"))
+            ) {
+                runCatching {
+                    val peekedSource = response.body.source().peek()
+                    if (!peekedSource.request(512L * 1024L + 1L)) {
+                        val playlistText = peekedSource.readUtf8()
+                        if (playlistText.trimStart().startsWith("#EXTM3U")) {
+                            val reqHdrs = LinkedHashMap<String, String>(8)
+                            for (i in 0 until request.headers.size) {
+                                reqHdrs[request.headers.name(i)] = request.headers.value(i)
+                            }
+                            FeHlsEngine.cachePlaylist(requestUrl, playlistText, contentType.ifBlank { null })
+                            FeHlsEngine.registerMediaPlaylist(requestUrl, playlistText, reqHdrs, warmFirstSegment = true)
                         }
-                    } else {
-                        logW(TAG) { "getVideoInterceptor: url=$requestUrl response.body() null, không có gì để peek" }
                     }
+                }.onFailure { e ->
+                    logW(TAG) { "getVideoInterceptor: url=$requestUrl không index được playlist: ${e.message}" }
                 }
             }
 
-            // ĐÍNH CHÍNH LẦN 2 (dựa trên bằng chứng mới nhất): log playlist đầy đủ xác
-            // nhận TOÀN BỘ segment trong sub-playlist — không ngoại lệ, trên MỌI CDN con
-            // (cdn1..cdn6) — đều dùng path "/img/...". Không có bất kỳ segment nào dùng
-            // path khác ("/video/", "/ts/", đuôi .ts...). Điều này cho thấy "/img/" là
-            // QUY ƯỚC PATH THẬT của CDN nonprofit.asia cho segment media (kỹ thuật giấu
-            // định dạng thật để né hotlink/bot), KHÔNG PHẢI dấu hiệu để phân biệt
-            // ảnh-thật-vs-segment-giả như 2 lần sửa trước đã giả định nhầm. Giả thuyết
-            // "PNG thật" trước đó dựa trên việc mở link KHÔNG kèm Referer trên trình
-            // duyệt và thấy trang chặn Cloudflare "Sorry, you have been blocked" — nhưng
-            // trang chặn đó CŨNG trả Content-Type: image/png, nên không thể dùng để kết
-            // luận nội dung thật của response khi app gọi (CÓ Referer/header đầy đủ) là
-            // gì. Khôi phục xử lý cho path "/img/" (bỏ loại trừ) để tìm sync-byte MPEG-TS
-            // như logic gốc — đồng thời thêm log dump nhiều byte + kiểm tra dấu hiệu HTML
-            // (trang chặn) để phân biệt rạch ròi 3 khả năng: (a) segment TS giả trang
-            // PNG hợp lệ -> cắt offset, (b) trang chặn Cloudflare giả dạng PNG -> log rõ
-            // để biết cần xử lý Cloudflare challenge, (c) ảnh PNG thật khác không liên
-            // quan -> giữ nguyên.
-            if (!cdnFixRegex.containsMatchIn(requestUrl)) {
+            if (!isNonprofit) {
                 return@Interceptor response
             }
 
-            logD(TAG) { "getVideoInterceptor: nonprofit.asia CDN khớp regex, cdnHost=$cdnHost url=$requestUrl HTTP code=${response.code} Content-Type=${response.header("Content-Type")} Content-Length=${response.header("Content-Length")} thời gian proceed=${proceedMs}ms" }
+            logD(TAG) { "getVideoInterceptor: nonprofit.asia CDN pass-through, cdnHost=$cdnHost url=$requestUrl HTTP code=${response.code} Content-Type=${response.header("Content-Type")} Content-Length=${response.header("Content-Length")} thời gian proceed=${proceedMs}ms" }
             StreamHealthStats.recordCdnProceed(cdnHost, proceedMs)
 
             val body = response.body
-            if (body == null) {
-                logW(TAG) { "getVideoInterceptor: nonprofit.asia url=$requestUrl response.body() null, trả nguyên response gốc" }
-                return@Interceptor response
-            }
 
             try {
                 // ZERO-COPY O(1) FAST-PATH:
@@ -1755,7 +1772,6 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
         const val EPISODE_TIMEOUT_MS = 35_000L
 
         // Biên dịch 1 lần duy nhất cho toàn bộ vòng đời class thay vì mỗi lần gọi.
-        private val cdnFixRegex = Regex("nonprofit\\.asia|cdn\\d+\\.nonprofit")
         private val apiJsPathRegex = Regex("/assets/[A-Za-z0-9._-]*[Aa]pi[A-Za-z0-9._-]*\\.js")
         private val apiUrlRegex = Regex("https://[a-zA-Z0-9.-]+/api")
 
@@ -1810,6 +1826,7 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
             sharedCheckinDone.set(false)
             apiCache.clear()
             feCookieCache.clear()
+            FeHlsEngine.clearAll()
         }
 
         // THEO DÕI ỔN ĐỊNH DÀI HẠN: getVideoInterceptor() chạy trên nhiều thread OkHttp
@@ -1926,20 +1943,45 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
         val slug: String? = null,
         val link: String? = null,
         val poster: String? = null,
+        val image: String? = null,
+        val posterUrl: String? = null,
         val episodes: String? = null,
         val current_episode: String? = null,
+        val totalEpisodes: String? = null,
         val type: String? = null,
-        val year: String? = null
+        val status: String? = null,
+        val year: String? = null,
+        val aired_from: String? = null
+    )
+
+    data class ApiPagination(
+        val current_page: Int? = null,
+        val last_page: Int? = null,
+        val per_page: Int? = null,
+        val total: Int? = null
     )
 
     data class ApiFilterData(
-        val posts: List<Post>? = null
+        val posts: List<Post>? = null,
+        val pagination: ApiPagination? = null
     )
 
     data class ApiFilterResponse(
         val success: Boolean? = null,
         val message: String? = null,
         val data: ApiFilterData? = null
+    )
+
+    data class ApiHomeListResponse(
+        val data: List<Post>? = null
+    )
+
+    data class ApiTopAnimeResponse(
+        val day: List<Post>? = null,
+        val week: List<Post>? = null,
+        val month: List<Post>? = null,
+        val year: List<Post>? = null,
+        val all: List<Post>? = null
     )
 
     data class VideoItem(
@@ -1953,7 +1995,9 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
         val poster: String?,
         val cover: String?,
         val type: String?,
+        val status: String? = null,
         val year: String?,
+        val aired_from: String? = null,
         val genres: List<GenreInfo>?,
         val videos: List<VideoItem>?,
         val score: Double?,
@@ -1993,6 +2037,9 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
         val url: String?,
         val server_name: String?,
         val player_type: String?,
+        val quality: String? = null,
+        val is_default: Boolean? = null,
+        val code: String? = null,
         val subtitles: List<SubtitleItem>?
     )
 
@@ -2016,6 +2063,7 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
         val poster: String?,
         val type: String?,
         val year: String?,
+        val aired_from: String? = null,
         val episodes: String?,
         val current_episode: String?
     )

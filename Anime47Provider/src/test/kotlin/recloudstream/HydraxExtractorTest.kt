@@ -482,4 +482,130 @@ class HydraxExtractorTest {
         assertEquals(1024, seg.availableBytes)
         assertTrue("publishCompleted must reuse cached ByteArray directly without 2 MiB copy", seg.data === cached)
     }
+
+    @Test
+    fun `ProgressiveSegment tracks active readers and race-free cancel flag across seek promotion`() {
+        val seg = ProgressiveSegment(1024, isPrefetch = true)
+        assertEquals(0, seg.activeReaderCount)
+        assertFalse(seg.cancelled)
+
+        seg.cancel()
+        assertTrue(seg.cancelled)
+
+        // Promoting a segment for an active seek clears cancelled flag cleanly.
+        seg.attachReader()
+        seg.promoteToUrgent()
+        assertEquals(1, seg.activeReaderCount)
+        assertFalse(seg.cancelled)
+        assertTrue(seg.isUrgent)
+        assertFalse(seg.isPrefetch)
+
+        seg.detachReader()
+        assertEquals(0, seg.activeReaderCount)
+    }
+
+    // ===================== Round 4: Comprehensive HY optimization tests =====================
+
+    @Test
+    fun `HostHealthTracker normalizes throughput per MiB and explores untried mirrors when primary is slow`() {
+        val tracker = HostHealthTracker()
+        val slowTail = "https://s1.slow.com"
+        val fastFull = "https://s1.fast.com"
+        val untried = "https://s1.untried.com"
+
+        // Tiny 50 KiB tail in 150 ms (~3145 ms/MiB) MUST lose to full 2 MiB in 600 ms (~300 ms/MiB).
+        tracker.recordSuccess(slowTail, bytes = 50L * 1024, durationMs = 150L)
+        tracker.recordSuccess(fastFull, bytes = 2L * 1024 * 1024, durationMs = 600L)
+
+        // Untried mirror (baseline 2000 ms/MiB) must outrank throttled slowTail (~3145 ms/MiB),
+        // while fastFull (~300 ms/MiB) stays first.
+        assertEquals(
+            listOf(fastFull, untried, slowTail),
+            tracker.orderCandidates(listOf(slowTail, fastFull, untried))
+        )
+
+        // Adaptive hedge delay bounds: default 1600ms, fast clamped to 1200ms, slow clamped to 2500ms.
+        assertEquals(1600L, tracker.computeHedgeDelayMs(untried))
+        assertEquals(1200L, tracker.computeHedgeDelayMs(fastFull))
+        assertEquals(2500L, tracker.computeHedgeDelayMs(slowTail))
+    }
+
+    @Test
+    fun `detectCorrectTotalSize finds missing mdat header even when free box precedes moov`() {
+        val ftyp = box("ftyp", ByteArray(16)) // 24B
+        val free = box("free", ByteArray(24)) // 32B
+        val stcoPlaceholder = box("stco", uint32BE(0) + uint32BE(1) + uint32BE(0))
+        val trakPlaceholder = box("trak", stcoPlaceholder)
+        val moovSize = 8 + trakPlaceholder.size
+        val moovEnd = ftyp.size + free.size + moovSize
+        val expectedChunkOffset = moovEnd + 8
+
+        val stco = box("stco", uint32BE(0) + uint32BE(1) + uint32BE(expectedChunkOffset))
+        val trak = box("trak", stco)
+        val moov = box("moov", trak)
+        val rawPayload = ByteArray(64) { 0x22 }
+        val declaredTotal = (ftyp.size + free.size + moov.size + rawPayload.size).toLong()
+        val seg0 = ftyp + free + moov + rawPayload
+
+        val correction = HydraxPure.detectCorrectTotalSize(declaredTotal, seg0)
+        assertNotNull("Expected missing mdat header detection past free box", correction)
+        assertEquals(declaredTotal + 8L, correction!!.realTotalSize)
+        assertEquals(moovEnd.toLong(), correction.mdatInsertOffset)
+    }
+
+    @Test
+    fun `detectCorrectTotalSize exits immediately without stalling when giant movie moov exceeds 2 MiB seg0`() {
+        val ftyp = box("ftyp", ByteArray(16)) // 24B
+        // Declare a 3 MiB moov box inside a 2 MiB seg0 where only the first 64 bytes have arrived!
+        val giantMoovHeader = uint32BE(3 * 1024 * 1024) + "moov".toByteArray(Charsets.US_ASCII) + ByteArray(32)
+        val seg0 = ProgressiveSegment(2 * 1024 * 1024)
+        val prefix = ftyp + giantMoovHeader
+        seg0.publish(prefix, 0, prefix.size, 0)
+
+        val result = HydraxPure.detectCorrectTotalSize(declaredTotalSize = 100L * 1024 * 1024, seg0 = seg0)
+        assertEquals(HydraxPure.DetectionResult.NoCorrection, result)
+    }
+
+    @Test
+    fun `ProgressiveSegment Dekker lock-free advancePublished never misses reader wakeups`() {
+        val total = 16 * 1024
+        val expected = ByteArray(total) { (it * 7 and 0xFF).toByte() }
+        val seg = ProgressiveSegment(total, isPrefetch = false)
+        val readOut = ByteArray(total)
+        val done = CountDownLatch(1)
+        val failed = AtomicBoolean(false)
+
+        val reader = Thread {
+            try {
+                var pos = 0
+                while (pos < total) {
+                    val avail = seg.awaitMoreThan(pos, 5000L)
+                    if (avail <= pos) {
+                        failed.set(true)
+                        return@Thread
+                    }
+                    System.arraycopy(seg.data, pos, readOut, pos, avail - pos)
+                    pos = avail
+                }
+            } finally {
+                done.countDown()
+            }
+        }
+        reader.start()
+
+        // Stream in tiny 128-byte increments exercising lock-free & waiter-wakeup transitions.
+        val dst = seg.data
+        var written = 0
+        while (written < total) {
+            val step = minOf(128, total - written)
+            System.arraycopy(expected, written, dst, written, step)
+            written += step
+            seg.advancePublished(written)
+            if (written % 1024 == 0) Thread.yield()
+        }
+        assertTrue(seg.markComplete())
+        assertTrue(done.await(3, TimeUnit.SECONDS))
+        assertFalse(failed.get())
+        assertArrayEquals(expected, readOut)
+    }
 }
