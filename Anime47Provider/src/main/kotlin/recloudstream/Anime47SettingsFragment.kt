@@ -14,9 +14,8 @@ class Anime47SettingsFragment : PreferenceFragmentCompat() {
 
     override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
         val context = preferenceManager.context
-        val screen = preferenceManager.createPreferenceScreen(context)
-
         preferenceManager.sharedPreferencesName = "anime47_prefs"
+        val screen = preferenceManager.createPreferenceScreen(context)
         val prefs = preferenceManager.sharedPreferences
 
         val accountCategory = PreferenceCategory(context).apply {
@@ -76,21 +75,19 @@ class Anime47SettingsFragment : PreferenceFragmentCompat() {
             summary = "Xóa tài khoản khỏi thiết bị"
             setIcon(android.R.drawable.ic_menu_delete)
             setOnPreferenceClickListener {
+                // Update EditTextPreference UI first (setText persists ""), then remove the keys
+                // from SharedPreferences so credentials are cleanly deleted from disk.
+                emailPref.text = ""
+                passwordPref.text = ""
                 prefs?.edit()?.apply {
                     remove("anime47_email")
                     remove("anime47_password")
                     apply()
                 }
-                // SỬA LỖI: trước đây chỉ xoá SharedPreferences, còn token đã đăng nhập
-                // vẫn nằm trong bộ nhớ của Anime47Provider đang chạy nên tài khoản coi
-                // như chưa thực sự đăng xuất khỏi phiên hiện tại (vẫn tiếp tục gọi API
-                // bằng token cũ cho tới khi nó tự hết hạn). Gọi thẳng vào companion của
-                // provider để vô hiệu hoá token đang cache ngay lập tức.
+                // Vô hiệu hoá token đang cache trong provider ngay lập tức.
                 Anime47Provider.invalidateCachedSession()
                 emailPref.summary = "Chưa thiết lập"
-                emailPref.text = ""
                 passwordPref.summary = "Chưa thiết lập"
-                passwordPref.text = ""
                 Toast.makeText(context, "Đã xóa tài khoản", Toast.LENGTH_SHORT).show()
                 true
             }

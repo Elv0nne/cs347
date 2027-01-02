@@ -50,6 +50,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
@@ -138,19 +139,32 @@ internal fun parseYear(year: String?, airedFrom: String?): Int? {
     return fromIso?.takeIf { it in 1900..2100 }
 }
 
-/** Pure helper: parses stream quality label (e.g. "1080p", "FHD", "720p", "HD") to height int, or null if unknown. */
+private val QUALITY_WH_REGEX = Regex("""(\d{3,4})\s*[xX×]\s*(\d{3,4})""")
+private val QUALITY_P_REGEX = Regex("""(?<![0-9])(\d{3,4})\s*p(?![a-z0-9])""", RegexOption.IGNORE_CASE)
+private val QUALITY_STD_NUM_REGEX = Regex("""(?<![0-9])(2160|1440|1080|720|540|480|360|240|144)(?![0-9])""")
+
+/**
+ * Pure helper: parses stream quality label (e.g. "1080p", "MP4 1080p", "x264 1080p", "1920x1080",
+ * "Full HD", "FHD", "2K", "HD") to height int, or null if unknown.
+ */
 internal fun parseStreamQuality(quality: String?): Int? {
     if (quality.isNullOrBlank()) return null
     val lower = quality.trim().lowercase(Locale.ROOT)
-    val digits = firstIntOrNull(lower)
-    if (digits != null && digits >= 144) return digits
-    return when {
-        lower.contains("4k") || lower.contains("uhd") -> 2160
-        lower.contains("fhd") || lower.contains("full hd") -> 1080
-        lower.contains("hd") -> 720
-        lower.contains("sd") -> 480
-        else -> null
+    QUALITY_WH_REGEX.find(lower)?.let { m ->
+        val w = m.groupValues[1].toIntOrNull() ?: 0
+        val h = m.groupValues[2].toIntOrNull() ?: 0
+        if (h >= 144) return FeHlsPure.normalizeResolutionHeight(w, h)
     }
+    QUALITY_P_REGEX.find(lower)?.groupValues?.get(1)?.toIntOrNull()?.takeIf { it >= 144 }?.let { return it }
+    QUALITY_STD_NUM_REGEX.find(lower)?.groupValues?.get(1)?.toIntOrNull()?.let { return it }
+    when {
+        lower.contains("4k") || lower.contains("uhd") -> return 2160
+        lower.contains("2k") || lower.contains("qhd") -> return 1440
+        lower.contains("fhd") || lower.contains("full hd") || lower.contains("fullhd") -> return 1080
+        lower.contains("hd") -> return 720
+        lower.contains("sd") -> return 480
+    }
+    return lower.toIntOrNull()?.takeIf { it >= 144 }
 }
 
 /** Pure helper: normalizes API status string to "ongoing", "completed", or null (leaves Upcoming null). */
@@ -273,6 +287,469 @@ internal fun findMpegTsOffset(data: ByteArray): Int {
     return -1
 }
 
+/**
+ * Pure helper: parses raw episode number strings (e.g. `"12"`, `"12.5"`, `"OVA"`, `"Special 1"`)
+ * into `(sortOrder, integerEpisodeOrNull)` so fractional or non-numeric episode numbers never
+ * break JSON deserialization or episode ordering.
+ */
+internal fun parseEpisodeSortKey(rawNumber: String?): Pair<Double, Int?> {
+    val trimmed = rawNumber?.trim().orEmpty()
+    if (trimmed.isEmpty()) return Double.MAX_VALUE to null
+    val asDouble = trimmed.toDoubleOrNull()
+    if (asDouble != null && !asDouble.isNaN() && !asDouble.isInfinite()) {
+        val intPart = asDouble.toInt()
+        return asDouble to intPart
+    }
+    val fallbackInt = firstIntOrNull(trimmed)
+    return Double.MAX_VALUE to fallbackInt
+}
+
+/**
+ * Canonicalizes episode number strings for grouping across fansub teams so `"1"`, `"01"`, and `"1.0"`
+ * merge into one episode entry (`"1"`), and `"12.50"` normalizes to `"12.5"`, while non-numeric
+ * labels (`"OVA"`, `"Special 1"`) retain their trimmed text.
+ */
+internal fun normalizeEpisodeGroupKey(rawNumber: String?): String {
+    val trimmed = rawNumber?.trim().orEmpty()
+    if (trimmed.isEmpty()) return ""
+    val asDouble = trimmed.toDoubleOrNull()
+    if (asDouble != null && !asDouble.isNaN() && !asDouble.isInfinite()) {
+        val asInt = asDouble.toInt()
+        if (asDouble == asInt.toDouble()) return asInt.toString()
+        // Strip leading/trailing redundant zeros from fractional numbers (e.g. "012.50" -> "12.5").
+        val stripped = trimmed.trimStart('0').let { if (it.startsWith(".")) "0$it" else it }
+            .trimEnd('0').trimEnd('.')
+        return stripped.ifEmpty { "0" }
+    }
+    return trimmed
+}
+
+/** Formats raw episode number strings cleanly (e.g. `"12"` / `"012"` / `"12.0"` -> `"Tập 12"`, `"12.50"` -> `"Tập 12.5"`, `"OVA"` -> `"OVA"`). */
+internal fun formatEpisodeLabel(rawNumber: String?): String {
+    val canonical = normalizeEpisodeGroupKey(rawNumber)
+    if (canonical.isEmpty()) return "Tập"
+    val asDouble = canonical.toDoubleOrNull()
+    if (asDouble != null && !asDouble.isNaN() && !asDouble.isInfinite()) {
+        return "Tập $canonical"
+    }
+    return canonical
+}
+
+/**
+ * Assigns deterministic server emission priority tiers so HY ALWAYS lands at the top of
+ * CloudStream's stable-sorted link list:
+ * - Tier 0: HY (Hydrax / Abyss)
+ * - Tier 1: FE (and primary HLS servers)
+ * - Tier 2: Backup / external embeds (Google Drive, YouTube, etc.)
+ */
+internal fun streamServerTier(url: String, serverName: String?): Int {
+    if (HydraxPure.isHydraxHost(url)) return 0
+    val lowerUrl = url.lowercase(Locale.ROOT)
+    val isExternal = lowerUrl.contains("drive.google.com") ||
+        lowerUrl.contains("youtube.com") ||
+        lowerUrl.contains("youtu.be")
+    if (isExternal) return 2
+    val lowerName = serverName?.trim()?.lowercase(Locale.ROOT).orEmpty()
+    if (lowerName.contains("backup") || lowerName == "dr" || lowerName.contains("drive")) return 2
+    return 1
+}
+
+private val FE_PNG_MAGIC = byteArrayOf(0x89.toByte(), 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)
+private val FE_CLOUDFLARE_BLOCK_MARKERS = listOf("cloudflare", "sorry, you have been blocked", "blocked", "<html")
+private const val FE_TS_SYNC_PEEK_BYTES = 65536L
+private const val FE_FALLBACK_MAX_BYTES = 16L * 1024L * 1024L
+
+private fun hasFePngMagicBuffer(buf: okio.Buffer): Boolean {
+    if (buf.size < FE_PNG_MAGIC.size.toLong()) return false
+    for (i in FE_PNG_MAGIC.indices) {
+        if (buf[i.toLong()] != FE_PNG_MAGIC[i]) return false
+    }
+    return true
+}
+
+/**
+ * Decoupled FE/nonprofit.asia video interceptor implementation (kept top-level so unit &
+ * fault-injection tests can exercise mid-skip `IOException` cleanup, transient retries, and
+ * pass-through PNG stripping directly without loading `MainAPI`).
+ */
+internal fun executeFeVideoInterceptor(
+    chain: Interceptor.Chain,
+    tag: String,
+    fallbackClientProvider: () -> OkHttpClient
+): okhttp3.Response {
+    var request = chain.request()
+
+    val requestHost = request.url.host
+    val authorityHeader = request.header("authority")
+    val originHeader = request.header("Origin")
+    val isNonprofit = FeHlsPure.isNonprofitCdnUrl(request.url.toString())
+    val stripAuthority = authorityHeader != null && !authorityHeader.equals(requestHost, ignoreCase = true)
+    val stripOrigin = isNonprofit && originHeader != null
+    if (stripAuthority || stripOrigin) {
+        logD(tag) { "getVideoInterceptor: dọn header authority/Origin lệch domain cho host=$requestHost" }
+        val rb = request.newBuilder()
+        if (stripAuthority) rb.removeHeader("authority")
+        if (stripOrigin) rb.removeHeader("Origin")
+        request = rb.build()
+    }
+
+    // 1. Zero-RTT RAM cache hit for preflighted/pre-warmed .m3u8 playlists.
+    FeHlsEngine.getCachedPlaylistResponse(request)?.let { cachedPlaylistResp ->
+        FeStreamHealth.segmentsSeen.incrementAndGet()
+        return cachedPlaylistResp
+    }
+
+    // 2. Accelerated FE HLS segment path: RAM cache hit (instant seek), progressive in-flight
+    // prefetch join, or urgent progressive streaming with parallel lookahead + cancel-on-seek.
+    if (isNonprofit) {
+        FeHlsEngine.serveSegmentOrNull(request)?.let { acceleratedResp ->
+            FeStreamHealth.segmentsSeen.incrementAndGet()
+            FeStreamHealth.maybeLogSummary(tag)
+            return acceleratedResp
+        }
+    }
+
+    val interceptorStartMs = System.currentTimeMillis()
+    FeStreamHealth.segmentsSeen.incrementAndGet()
+
+    val proceedStartMs = System.currentTimeMillis()
+    var response = chain.proceed(request)
+    // Fast single retry for transient CDN edge errors (429/502/503/504) on idempotent GETs.
+    if (isTransientHttpCode(response.code) && request.method.equals("GET", ignoreCase = true)) {
+        val failedCode = response.code
+        response.close()
+        FeStreamHealth.transientRetries.incrementAndGet()
+        logW(tag) { "getVideoInterceptor: HTTP $failedCode từ host=${request.url.host}, retry nhanh 1 lần sau 120ms" }
+        try {
+            Thread.sleep(120L)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw IOException("Interrupted during FE retry")
+        }
+        response = chain.proceed(request)
+    }
+    val proceedMs = System.currentTimeMillis() - proceedStartMs
+    val requestUrl = request.url.toString()
+    val cdnHost = request.url.host
+
+    logD(tag) { "getVideoInterceptor: request qua đây -> host=${request.url.host} path=${request.url.encodedPath} HTTP code=${response.code} Content-Type=${response.header("Content-Type")}" }
+
+    // Index any non-cached playlist (.m3u8 / /file/) passing through (redirect-safe) so master
+    // playlists and variant switches get full lookahead prefetch & cancel-on-seek.
+    val contentType = response.header("Content-Type") ?: ""
+    val finalRespUrl = response.request.url.toString()
+    val declaredPlaylistLen = response.body.contentLength()
+    if (!isNonprofit && response.isSuccessful && declaredPlaylistLen <= 512L * 1024L &&
+        (contentType.contains("mpegurl", ignoreCase = true) ||
+            requestUrl.contains("/m3u8/") ||
+            requestUrl.contains("/file/") ||
+            finalRespUrl.contains("/m3u8/") ||
+            requestUrl.substringBefore('?').endsWith(".m3u8", ignoreCase = true))
+    ) {
+        runCatching {
+            response.body.source().peek().use { peekedSource ->
+                if (!peekedSource.request(512L * 1024L + 1L)) {
+                    val playlistText = peekedSource.readUtf8()
+                    if (FeHlsPure.isM3u8Playlist(playlistText)) {
+                        val reqHdrs = LinkedHashMap<String, String>(8)
+                        for (i in 0 until request.headers.size) {
+                            reqHdrs[request.headers.name(i)] = request.headers.value(i)
+                        }
+                        val setCookies = FeHlsPure.collectRedirectSetCookies(response)
+                        if (setCookies.isNotEmpty()) {
+                            val existingCookie = reqHdrs.entries
+                                .firstOrNull { it.key.equals("Cookie", ignoreCase = true) }?.value
+                            val merged = FeHlsPure.mergeCookieHeader(existingCookie, setCookies)
+                            if (merged.isNotEmpty()) {
+                                val oldKey = reqHdrs.keys.firstOrNull { it.equals("Cookie", ignoreCase = true) }
+                                if (oldKey != null) reqHdrs.remove(oldKey)
+                                reqHdrs["Cookie"] = merged
+                            }
+                        }
+                        FeHlsEngine.warmUpFromPlaylist(
+                            playlistUrl = requestUrl,
+                            playlistText = playlistText,
+                            playlistHeaders = reqHdrs,
+                            warmSegments = true,
+                            finalUrl = finalRespUrl,
+                            fromPlayerRequest = true
+                        )
+                    }
+                }
+            }
+        }.onFailure { e ->
+            logW(tag) { "getVideoInterceptor: url=$requestUrl không index được playlist: ${e.message}" }
+        }
+    }
+
+    if (!isNonprofit || !response.isSuccessful) {
+        return response
+    }
+
+    logD(tag) { "getVideoInterceptor: nonprofit.asia CDN pass-through, cdnHost=$cdnHost url=$requestUrl HTTP code=${response.code} Content-Type=${response.header("Content-Type")} Content-Length=${response.header("Content-Length")} thời gian proceed=${proceedMs}ms" }
+    FeStreamHealth.recordCdnProceed(cdnHost, proceedMs)
+
+    val body = response.body
+    val originalLength = body.contentLength()
+
+    return try {
+        val source = body.source()
+        val learnedOffset = FeStreamHealth.lastGoodOffsetByHost[cdnHost]
+        val expectedOffset = learnedOffset ?: FeStreamHealth.EXPECTED_TS_OFFSET
+        var offset = -1
+        var peekedBytesArray: ByteArray? = null
+        var peekedBytes = 0L
+
+        val peeked = source.peek()
+        try {
+            val hasMinSync = peeked.request(TS_PACKET_SIZE * 2L + 1L)
+            val pBuf = peeked.buffer
+            if (hasMinSync &&
+                pBuf[0L] == 0x47.toByte() &&
+                pBuf[TS_PACKET_SIZE.toLong()] == 0x47.toByte() &&
+                pBuf[TS_PACKET_SIZE * 2L] == 0x47.toByte()
+            ) {
+                offset = 0
+                peekedBytes = pBuf.size
+                FeStreamHealth.fastPathHits.incrementAndGet()
+            } else if (expectedOffset > 0 && hasFePngMagicBuffer(pBuf)) {
+                val needed = expectedOffset.toLong() + TS_PACKET_SIZE * 2L + 1L
+                if (peeked.request(needed) &&
+                    pBuf[expectedOffset.toLong()] == 0x47.toByte() &&
+                    pBuf[expectedOffset.toLong() + TS_PACKET_SIZE] == 0x47.toByte() &&
+                    pBuf[expectedOffset.toLong() + TS_PACKET_SIZE * 2L] == 0x47.toByte()
+                ) {
+                    offset = expectedOffset
+                    peekedBytes = needed
+                    FeStreamHealth.fastPathHits.incrementAndGet()
+                } else if (originalLength > expectedOffset.toLong() &&
+                    originalLength < needed &&
+                    peeked.request(originalLength) &&
+                    FeHlsPure.hasValidShortPngWrappedTsBuffer(
+                        pBuf, expectedOffset, originalLength, isKnownHostOffset = (learnedOffset != null)
+                    )
+                ) {
+                    offset = expectedOffset
+                    peekedBytes = originalLength
+                    FeStreamHealth.fastPathHits.incrementAndGet()
+                }
+            }
+
+            if (offset < 0) {
+                FeStreamHealth.fullScanHits.incrementAndGet()
+                peeked.request(FE_TS_SYNC_PEEK_BYTES)
+                val availToCopy = minOf(pBuf.size, FE_TS_SYNC_PEEK_BYTES)
+                val arr = pBuf.readByteArray(availToCopy)
+                peekedBytesArray = arr
+                peekedBytes = arr.size.toLong()
+
+                if (peekedBytes < FE_TS_SYNC_PEEK_BYTES) {
+                    FeStreamHealth.peekShort.incrementAndGet()
+                    logW(tag) { "getVideoInterceptor: PEEK_SHORT cdnHost=$cdnHost url=$requestUrl chỉ peek được $peekedBytes/$FE_TS_SYNC_PEEK_BYTES byte" }
+                }
+                val hasPngMagic = arr.size >= FE_PNG_MAGIC.size &&
+                    FE_PNG_MAGIC.indices.all { arr[it] == FE_PNG_MAGIC[it] }
+                if (!hasPngMagic && peekedBytes > 0) {
+                    FeStreamHealth.badMagic.incrementAndGet()
+                    logW(tag) { "getVideoInterceptor: PEEK_BAD_MAGIC cdnHost=$cdnHost url=$requestUrl 8 byte đầu=[${(0 until minOf(8, arr.size)).joinToString(" ") { "%02x".format(arr[it]) }}]" }
+                }
+                offset = findMpegTsOffset(arr)
+                val effectiveTotal = if (originalLength > 0L) originalLength else arr.size.toLong()
+                if (offset < 0 && effectiveTotal in 200L until FE_TS_SYNC_PEEK_BYTES) {
+                    offset = FeHlsPure.detectShortTrailingTsOffset(
+                        arr, arr.size, expectedOffset, effectiveTotal, isKnownHostOffset = (learnedOffset != null)
+                    )
+                }
+                if (offset > 0) {
+                    FeStreamHealth.lastGoodOffsetByHost[cdnHost] = offset
+                }
+            }
+        } finally {
+            peeked.close()
+        }
+
+        logD(tag) {
+            val sampleHex = peekedBytesArray?.let { arr ->
+                (0 until minOf(16, arr.size)).joinToString(" ") { "%02x".format(arr[it]) }
+            } ?: "fast-path"
+            "getVideoInterceptor: nonprofit.asia cdnHost=$cdnHost url=$requestUrl peeked=$peekedBytes hex=[$sampleHex] offset=$offset"
+        }
+        FeStreamHealth.nonprofitSegments.incrementAndGet()
+        if (offset > 0) {
+            FeStreamHealth.offsetFoundFirstPeek.incrementAndGet()
+            FeStreamHealth.recordOffset(offset)
+            if (offset != FeStreamHealth.EXPECTED_TS_OFFSET) {
+                logW(tag) { "getVideoInterceptor: OFFSET_MISMATCH cdnHost=$cdnHost url=$requestUrl offset=$offset KHÁC ${FeStreamHealth.EXPECTED_TS_OFFSET}" }
+            }
+        } else if (offset == 0) {
+            FeStreamHealth.offsetZero.incrementAndGet()
+        }
+        if (offset < 0) {
+            val arr = peekedBytesArray ?: ByteArray(0)
+            val asIso = String(arr, Charsets.ISO_8859_1)
+            val looksLikeCloudflareBlock = FE_CLOUDFLARE_BLOCK_MARKERS.any {
+                asIso.contains(it, ignoreCase = true)
+            }
+            if (looksLikeCloudflareBlock) {
+                FeStreamHealth.cloudflareBlockSuspected.incrementAndGet()
+                Log.e(tag, "getVideoInterceptor: nonprofit.asia url=$requestUrl NGHI VẤN trang chặn Cloudflare ($peekedBytes byte đầu)")
+            } else {
+                logW(tag) { "getVideoInterceptor: nonprofit.asia url=$requestUrl KHÔNG tìm thấy byte đồng bộ MPEG-TS (0x47) trong $peekedBytes byte đầu -> thử fallback OkHttp thuần" }
+            }
+
+            if (!looksLikeCloudflareBlock && request.method.equals("GET", ignoreCase = true)) {
+                FeStreamHealth.fallbackTriggered.incrementAndGet()
+                val fallbackResult = runCatching {
+                    val fallbackClient = fallbackClientProvider()
+                    val fallbackReqBuilder = Request.Builder()
+                        .url(requestUrl)
+                        .header("Referer", request.header("Referer") ?: "")
+                        .header("Accept-Encoding", "identity")
+                        .header("Sec-Fetch-Dest", "video")
+                        .header("Sec-Fetch-Mode", "no-cors")
+                        .header("Sec-Fetch-Site", "cross-site")
+                    request.header("Cookie")?.let { fallbackReqBuilder.header("Cookie", it) }
+                    request.header("User-Agent")?.let { fallbackReqBuilder.header("User-Agent", it) }
+                    fallbackClient.newCall(fallbackReqBuilder.build()).execute().use { resp ->
+                        if (!resp.isSuccessful) return@use null
+                        val fbBody = resp.body
+                        val declared = fbBody.contentLength()
+                        if (declared > FE_FALLBACK_MAX_BYTES) return@use null
+                        val fbSource = fbBody.source()
+                        if (fbSource.request(FE_FALLBACK_MAX_BYTES + 1L)) return@use null
+                        fbSource.readByteArray()
+                    }
+                }
+                val fallbackBytes = fallbackResult.getOrNull()
+                if (fallbackBytes != null && fallbackBytes.isNotEmpty()) {
+                    var fallbackOffset = findMpegTsOffset(fallbackBytes)
+                    if (fallbackOffset < 0) {
+                        fallbackOffset = FeHlsPure.detectShortTrailingTsOffset(
+                            fallbackBytes, fallbackBytes.size, expectedOffset,
+                            fallbackBytes.size.toLong(), isKnownHostOffset = (learnedOffset != null)
+                        )
+                    }
+                    if (fallbackOffset >= 0) {
+                        if (fallbackOffset > 0) {
+                            FeStreamHealth.lastGoodOffsetByHost[cdnHost] = fallbackOffset
+                        }
+                        FeStreamHealth.fallbackSucceeded.incrementAndGet()
+                        val trimmed = if (fallbackOffset > 0) {
+                            fallbackBytes.copyOfRange(fallbackOffset, fallbackBytes.size)
+                        } else {
+                            fallbackBytes
+                        }
+                        val rangeHeader = request.header("Range")
+                        body.close()
+                        FeStreamHealth.totalProcessingMs.addAndGet(System.currentTimeMillis() - interceptorStartMs)
+                        FeStreamHealth.maybeLogSummary(tag)
+                        val fbRespBuilder = response.newBuilder()
+                            .removeHeader("Content-Encoding")
+                            .removeHeader("Transfer-Encoding")
+                            .removeHeader("Content-Range")
+                        if (rangeHeader != null) {
+                            val totalLen = trimmed.size.toLong()
+                            val (rStart, rEnd) = HydraxPure.parseRange(rangeHeader, totalLen)
+                            if (rStart > rEnd || rStart < 0L || rEnd >= totalLen) {
+                                return fbRespBuilder
+                                    .code(416)
+                                    .message("Range Not Satisfiable")
+                                    .header("Content-Range", "bytes */$totalLen")
+                                    .header("Content-Length", "0")
+                                    .body("".toResponseBody(null))
+                                    .build()
+                            }
+                            val slice = trimmed.copyOfRange(rStart.toInt(), rEnd.toInt() + 1)
+                            return fbRespBuilder
+                                .code(206)
+                                .message("Partial Content")
+                                .header("Content-Range", "bytes $rStart-$rEnd/$totalLen")
+                                .header("Content-Length", slice.size.toString())
+                                .body(slice.toResponseBody(body.contentType()))
+                                .build()
+                        }
+                        return fbRespBuilder
+                            .code(200)
+                            .message("OK")
+                            .header("Content-Length", trimmed.size.toString())
+                            .body(trimmed.toResponseBody(body.contentType()))
+                            .build()
+                    } else {
+                        FeStreamHealth.fallbackFailed.incrementAndGet()
+                        logW(tag) { "getVideoInterceptor: nonprofit.asia url=$requestUrl fallback CŨNG không tìm được sync-byte -> giữ nguyên response gốc" }
+                    }
+                } else {
+                    FeStreamHealth.fallbackFailed.incrementAndGet()
+                    logW(tag) { "getVideoInterceptor: nonprofit.asia url=$requestUrl fallback thất bại hoặc rỗng (${fallbackResult.exceptionOrNull()?.message})" }
+                }
+            }
+        } else if (offset > 0) {
+            source.skip(offset.toLong())
+
+            val verifyByte: Byte? = if (source.buffer.size >= 1L) {
+                source.buffer[0L]
+            } else if (source.request(1L)) {
+                source.buffer[0L]
+            } else {
+                null
+            }
+            if (verifyByte != null && verifyByte != 0x47.toByte()) {
+                FeStreamHealth.offsetVerifyFailed.incrementAndGet()
+                FeStreamHealth.lastGoodOffsetByHost.remove(cdnHost)
+                Log.e(tag, "getVideoInterceptor: OFFSET_VERIFY_FAILED cdnHost=$cdnHost url=$requestUrl sau khi skip($offset) byte đầu tiên = 0x${"%02x".format(verifyByte.toInt() and 0xFF)} (mong đợi 0x47)")
+            } else if (verifyByte == null) {
+                logW(tag) { "getVideoInterceptor: OFFSET_VERIFY_EOF cdnHost=$cdnHost url=$requestUrl sau khi skip($offset) không còn byte nào để verify" }
+            } else {
+                FeStreamHealth.offsetVerifyOk.incrementAndGet()
+            }
+        }
+
+        val fixedLength = if (offset > 0 && originalLength > offset) {
+            originalLength - offset
+        } else if (offset > 0 && originalLength >= 0) {
+            -1L
+        } else {
+            originalLength
+        }
+
+        val fixedBody = object : ResponseBody() {
+            override fun contentType() = body.contentType()
+            override fun contentLength() = fixedLength
+            override fun source() = source
+        }
+
+        val responseBuilder = response.newBuilder().body(fixedBody)
+        if (offset > 0) {
+            if (fixedLength >= 0) {
+                responseBuilder.header("Content-Length", fixedLength.toString())
+                if (response.code == 206 && fixedLength > 0L) {
+                    responseBuilder.header("Content-Range", "bytes 0-${fixedLength - 1}/$fixedLength")
+                }
+            } else {
+                responseBuilder.removeHeader("Content-Length")
+                if (response.code == 206) {
+                    responseBuilder.removeHeader("Content-Range")
+                }
+            }
+        }
+        FeStreamHealth.totalProcessingMs.addAndGet(System.currentTimeMillis() - interceptorStartMs)
+        FeStreamHealth.maybeLogSummary(tag)
+        val totalMs = System.currentTimeMillis() - interceptorStartMs
+        logD(tag) { "getVideoInterceptor: THROUGHPUT cdnHost=$cdnHost offset=$offset contentLength=$fixedLength thời gian proceed=${proceedMs}ms tổng xử lý interceptor=${totalMs}ms" }
+        responseBuilder.build()
+    } catch (e: IOException) {
+        // CRITICAL: Never return a half-consumed/corrupted HTTP 200 response after a mid-peek or
+        // mid-skip IOException — close the broken socket/body and rethrow so OkHttp does not
+        // poison the connection pool and ExoPlayer cleanly retries the segment!
+        runCatching { response.close() }
+        FeStreamHealth.ioExceptions.incrementAndGet()
+        FeStreamHealth.totalProcessingMs.addAndGet(System.currentTimeMillis() - interceptorStartMs)
+        FeStreamHealth.maybeLogSummary(tag)
+        Log.e(tag, "getVideoInterceptor: nonprofit.asia cdnHost=$cdnHost url=$requestUrl IOException khi đọc/skip source: ${e.message}", e)
+        throw e
+    }
+}
+
 private inline fun logD(tag: String, message: () -> String) {
     if (Log.isLoggable(tag, Log.DEBUG)) Log.d(tag, message())
 }
@@ -295,22 +772,24 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
     private val apiBaseUrl = "https://animevui.com/api"
     private val apiBaseMutex = Mutex()
     @Volatile private var resolvedApiBase: String? = null
-    @Volatile private var siteFallbackAttempted: Boolean = false
+    @Volatile private var lastSiteFallbackAttemptMs: Long = 0L
 
     /**
      * Zero-RTT cold start: uses `apiBaseUrl` immediately without wasting a blocking 45 KB probe
      * round-trip on startup; falls back to auto-detecting the API domain from site JS lazily only
-     * if a real API request hits an I/O failure.
+     * if a real API request hits an I/O failure (re-attempts after 5 min cooldown if offline at boot).
      */
     private fun apiBase(): String = resolvedApiBase ?: apiBaseUrl
 
     private suspend fun recoverApiBaseFromSite(failedBase: String): String? {
-        if (siteFallbackAttempted) return null
+        val now = System.currentTimeMillis()
+        if (now - lastSiteFallbackAttemptMs < SITE_FALLBACK_COOLDOWN_MS) return null
         return apiBaseMutex.withLock {
             val current = resolvedApiBase
             if (current != null && current != failedBase) return@withLock current
-            if (siteFallbackAttempted) return@withLock null
-            siteFallbackAttempted = true
+            val lockedNow = System.currentTimeMillis()
+            if (lockedNow - lastSiteFallbackAttemptMs < SITE_FALLBACK_COOLDOWN_MS) return@withLock null
+            lastSiteFallbackAttemptMs = lockedNow
             val detected = detectApiBaseFromSite()
             if (detected != null && detected != failedBase) {
                 logD(TAG) { "API base fallback detected from site = $detected" }
@@ -819,6 +1298,9 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
             val password = prefs?.getString("anime47_password", "") ?: ""
 
             if (email.isBlank() || password.isBlank()) {
+                if (effectiveStale != null) {
+                    Session.sharedCachedToken.compareAndSet(effectiveStale, null)
+                }
                 logW(TAG) { "ensureToken: DỪNG - chưa cấu hình email/password trong Settings, không thể đăng nhập" }
                 return@withLock null
             }
@@ -838,20 +1320,35 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
                     interceptor = interceptor,
                     timeout = 15
                 )
-                logD(TAG) { "ensureToken: /auth/login trả về HTTP code=${response.code} successful=${response.isSuccessful}" }
+                try {
+                    logD(TAG) { "ensureToken: /auth/login trả về HTTP code=${response.code} successful=${response.isSuccessful}" }
 
-                val loginResponse: LoginResponse = mapper.readValue(
-                    response.text,
-                    LoginResponse::class.java
-                )
-                val newToken = loginResponse.access_token
-                if (!newToken.isNullOrBlank()) {
-                    applyNewTokensLocked(newToken, loginResponse.refresh_token, loginResponse.expires_in)
-                    logD(TAG) { "ensureToken: login THÀNH CÔNG, đã cập nhật cachedToken (độ dài=${newToken.length}, expires_in=${loginResponse.expires_in})" }
-                } else {
-                    Log.e(TAG, "ensureToken: THẤT BẠI - /auth/login trả về access_token rỗng/null. Response 300 ký tự đầu: ${response.text.take(300)}")
+                    val responseText = response.text
+                    if (!response.isSuccessful) {
+                        if ((response.code == 401 || response.code == 403) && effectiveStale != null) {
+                            Session.sharedCachedToken.compareAndSet(effectiveStale, null)
+                        }
+                        Log.e(TAG, "ensureToken: THẤT BẠI - /auth/login HTTP ${response.code}. 300 ký tự đầu: ${responseText.take(300)}")
+                        return@withLock null
+                    }
+                    val loginResponse: LoginResponse = mapper.readValue(
+                        responseText,
+                        LoginResponse::class.java
+                    )
+                    val newToken = loginResponse.access_token
+                    if (!newToken.isNullOrBlank()) {
+                        applyNewTokensLocked(newToken, loginResponse.refresh_token, loginResponse.expires_in)
+                        logD(TAG) { "ensureToken: login THÀNH CÔNG, đã cập nhật cachedToken (độ dài=${newToken.length}, expires_in=${loginResponse.expires_in})" }
+                    } else {
+                        if (forceRefresh && effectiveStale != null) {
+                            Session.sharedCachedToken.compareAndSet(effectiveStale, null)
+                        }
+                        Log.e(TAG, "ensureToken: THẤT BẠI - /auth/login trả về access_token rỗng/null. Response 300 ký tự đầu: ${responseText.take(300)}")
+                    }
+                    newToken
+                } finally {
+                    runCatching { response.okhttpResponse.close() }
                 }
-                newToken
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -930,6 +1427,7 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
         return text.contains("\"PRIVATE_MODE\"") ||
             text.contains("\"UNAUTHORIZED\"", ignoreCase = true) ||
             text.contains("\"unauthorized\"", ignoreCase = true) ||
+            text.contains("unauthenticated", ignoreCase = true) ||
             text.contains("\"TOKEN_EXPIRED\"", ignoreCase = true) ||
             text.contains("jwt expired", ignoreCase = true)
     }
@@ -1187,10 +1685,12 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
                 timeout = 15
             )
         }
-        val firstCode: Int
+        var finalCode: Int
+        var finalSuccessful: Boolean
         var text = try {
-            firstCode = firstResponse.code
-            logD(TAG) { "fetchApi: url=$url trả về HTTP code=$firstCode successful=${firstResponse.isSuccessful}" }
+            finalCode = firstResponse.code
+            finalSuccessful = firstResponse.isSuccessful
+            logD(TAG) { "fetchApi: url=$url trả về HTTP code=$finalCode successful=$finalSuccessful" }
             firstResponse.text
         } finally {
             runCatching { firstResponse.okhttpResponse.close() }
@@ -1199,24 +1699,12 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
         // Token cũ không còn hợp lệ (hết hạn hoặc bị thu hồi) hoặc request trả về mã
         // 401: xoá cache, ép đăng nhập lại một lần rồi thử lại request thay vì bắt
         // người dùng tự vào cài đặt đăng nhập lại.
-        val looksStale = looksExpiredOrUnauthorized(text) || firstCode == 401
+        val looksStale = looksExpiredOrUnauthorized(text) || finalCode == 401
         if (looksStale) {
-            logW(TAG) { "fetchApi: url=$url phát hiện token hết hạn/không hợp lệ (code=$firstCode), thử đăng nhập lại rồi retry 1 lần" }
-            // SỬA LỖI (race condition): không còn "cachedToken = null" ở đây ngoài
-            // mutex — thao tác này trước đây có thể vô tình xoá mất token mới mà một
-            // coroutine khác vừa login lại thành công (xem ghi chú tại ensureToken()).
-            // Thay vào đó truyền token cũ (đã biết là hỏng) vào ensureToken() để nó tự
-            // quyết định dưới lock: chỉ login lại nếu cachedToken hiện tại vẫn đúng là
-            // token hỏng này; nếu đã có ai đó thay bằng token mới hơn thì dùng luôn.
+            logW(TAG) { "fetchApi: url=$url phát hiện token hết hạn/không hợp lệ (code=$finalCode), thử đăng nhập lại rồi retry 1 lần" }
             val staleToken = headers["Authorization"]?.removePrefix("Bearer ")
             val retryHeaders = getAuthHeaders(forceRefresh = true, staleToken = staleToken)
 
-            // Nếu retryHeaders không có Authorization, có 2 khả năng: (a) chưa từng
-            // đăng nhập từ đầu -> giữ nguyên lỗi gốc là đúng ý; hoặc (b) đã có tài
-            // khoản lưu nhưng login lại thất bại thật sự (sai mật khẩu đã lưu, hoặc
-            // mất mạng ngay lúc login) -> cũng không có gì để retry thêm, giữ nguyên
-            // response gốc (text) là lựa chọn hợp lý duy nhất; looksExpiredOrUnauthorized()
-            // bên dưới sẽ bắt lại và báo lỗi rõ ràng cho người dùng trong cả hai trường hợp.
             if (retryHeaders.containsKey("Authorization")) {
                 logD(TAG) { "fetchApi: retry GET url=$activeUrl với token mới" }
                 var retryResponse = app.get(
@@ -1236,7 +1724,9 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
                     )
                 }
                 text = try {
-                    logD(TAG) { "fetchApi: retry url=$activeUrl trả về HTTP code=${retryResponse.code} successful=${retryResponse.isSuccessful}" }
+                    finalCode = retryResponse.code
+                    finalSuccessful = retryResponse.isSuccessful
+                    logD(TAG) { "fetchApi: retry url=$activeUrl trả về HTTP code=$finalCode successful=$finalSuccessful" }
                     retryResponse.text
                 } finally {
                     runCatching { retryResponse.okhttpResponse.close() }
@@ -1246,9 +1736,16 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
             }
         }
 
-        if (looksExpiredOrUnauthorized(text)) {
-            Log.e(TAG, "fetchApi: DỪNG - url=$url vẫn báo cần đăng nhập sau khi retry. 300 ký tự đầu response: ${text.take(300)}")
+        if (finalCode == 401 || looksExpiredOrUnauthorized(text)) {
+            Log.e(TAG, "fetchApi: DỪNG - url=$url vẫn báo cần đăng nhập sau khi retry (code=$finalCode). 300 ký tự đầu response: ${text.take(300)}")
             throw ErrorLoadingException("Trang web yêu cầu đăng nhập. Vui lòng mở cài đặt tiện ích để cấu hình tài khoản.")
+        }
+
+        // Never deserialize/cache non-2xx JSON error payloads (e.g. HTTP 500/429 {"message":...})
+        // as empty valid responses for 90s!
+        if (!finalSuccessful) {
+            Log.e(TAG, "fetchApi: THẤT BẠI - url=$activeUrl HTTP $finalCode. 300 ký tự đầu: ${text.take(300)}")
+            throw IOException("Anime47 API HTTP $finalCode cho $activeUrl")
         }
 
         return try {
@@ -1449,7 +1946,7 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
                 "completed" -> ShowStatus.Completed
                 else -> null
             }
-            val score = detail.score?.toString()?.let { Score.from10(it) }
+            val score = detail.score?.trim()?.toDoubleOrNull()?.let { Score.from10(it.toString()) }
             val trailerUrls = detail.videos
                 ?.mapNotNull { it.url?.takeIf(String::isNotBlank) }
                 ?.distinct()
@@ -1465,18 +1962,25 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
             val episodeItems = episodeResponse.teams.orEmpty()
                 .flatMap { it.groups.orEmpty() }
                 .flatMap { it.episodes.orEmpty() }
-                .filter { it.id != null && it.number != null }
+                .filter { it.id != null && !it.number.isNullOrBlank() }
 
             val sortedEpisodeGroups = episodeItems
-                .groupBy { it.number!! }
+                .groupBy { normalizeEpisodeGroupKey(it.number) }
                 .entries
-                .sortedBy { it.key }
-                .map { (number, items) ->
+                .filter { it.key.isNotEmpty() }
+                .sortedWith(
+                    compareBy<Map.Entry<String, List<EpisodeListItem>>> { parseEpisodeSortKey(it.key).first }
+                        .thenBy { parseEpisodeSortKey(it.key).second ?: Int.MAX_VALUE }
+                        .thenBy { it.key }
+                )
+                .map { (rawNum, items) ->
                     val ids = items.mapNotNull { it.id }.distinct()
                     val data = ids.joinToString(prefix = "[", postfix = "]")
+                    val (_, epInt) = parseEpisodeSortKey(rawNum)
+                    val epLabel = formatEpisodeLabel(rawNum)
                     ids to newEpisode(data) {
-                        this.name = "Tập $number"
-                        this.episode = number
+                        this.name = epLabel
+                        this.episode = epInt
                     }
                 }
 
@@ -1495,8 +1999,9 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
 
             val recommendations = recsResponse?.data?.mapNotNull { item ->
                 val link = fixUrl(item.link) ?: return@mapNotNull null
+                val recTitle = item.title?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
                 createSearchResponse(
-                    item.title ?: "",
+                    recTitle,
                     item.poster,
                     link,
                     parseYear(item.year, item.aired_from),
@@ -1561,44 +2066,55 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
 
         val loaded = AtomicBoolean(false)
         val referer = "$mainUrl/"
+        // Deterministic server priority ordering: HY links emit live immediately (so HY ALWAYS
+        // lands first in CloudStream's stable-sorted VideoState.links and auto-plays #1), while
+        // FE and Backup/external links resolve fully in parallel and flush strictly AFTER HY!
+        val emitLock = Any()
+        val bufferedFeLinks = ArrayList<ExtractorLink>(8)
+        val bufferedOtherLinks = ArrayList<ExtractorLink>(4)
 
-        // HIỆU NĂNG: các episode được xử lý song song với nhau (map { async { ... } }),
-        // và bên trong mỗi episode, mọi server FE/HY của episode đó cũng chạy song song
-        // (xem loadEpisodeStreams). Tổng thời gian loadLinks() chỉ còn phụ thuộc vào
-        // request/server chậm nhất trong toàn bộ tập hợp, thay vì tổng dồn tuần tự.
-        //
-        // ĐỘ ỔN ĐỊNH: mỗi episode được bọc trong withTimeoutOrNull(25s) — nếu không có
-        // giới hạn này, một server bị treo (CDN không phản hồi nhưng không đóng kết nối
-        // để trigger timeout ở tầng OkHttp) có thể khiến awaitAll() bên ngoài chờ vô
-        // thời hạn dù các episode/server khác đã xong từ lâu.
-        //
-        // SỬA LỖI (ngân sách thời gian không khớp): trước đây comment ở đây ước tính "15s
-        // watch-info + embed 15s + 1 retry" là đủ trong 25s, nhưng đó là phép cộng sai —
-        // watch-info (fetchApi, timeout=15s) chạy TRƯỚC, rồi các stream mới chạy song
-        // song, và bên trong nhánh HY, fetchMp4Metadata() có thể tự gọi app.get() TUẦN
-        // TỰ tới 2 lần (mỗi lần timeout riêng) nếu lần đầu lỗi/5xx. Trường hợp xấu nhất
-        // thực tế là watch-info (tới 15s) + embed lần 1 (tới HY_EMBED_TIMEOUT_MS) + embed
-        // lần 2 (tới HY_EMBED_TIMEOUT_MS) chạy TUẦN TỰ trong cùng 1 coroutine con — với
-        // giá trị 15s cũ cho mỗi lần embed, tổng có thể lên tới 15+15+15=45s, vượt xa
-        // ngân sách 25s và khiến withTimeoutOrNull hủy giữa chừng oan uổng dù server đang
-        // phản hồi chậm nhưng vẫn trong giới hạn hợp lý của chính nó. Hạ timeout mỗi lần
-        // gọi embed xuống HY_EMBED_TIMEOUT_MS (8s) để tổng trường hợp xấu nhất
-        // (15 + 8 + 8 = 31s vẫn hơi vượt, nên đồng thời nới outer timeout xuống còn phụ
-        // thuộc vào EPISODE_TIMEOUT_MS bên dưới thay vì hằng số rời rạc) — xem
-        // EPISODE_TIMEOUT_MS.
         coroutineScope {
             episodeIds.map { id ->
                 async {
                     withTimeoutOrNull(EPISODE_TIMEOUT_MS) {
-                        loadEpisodeStreams(id, referer, loaded, subtitleCallback, callback)
+                        loadEpisodeStreams(
+                            episodeId = id,
+                            referer = referer,
+                            loaded = loaded,
+                            subtitleCallback = subtitleCallback,
+                            hyCallback = callback,
+                            feLinkCollector = { link ->
+                                synchronized(emitLock) { bufferedFeLinks.add(link) }
+                            },
+                            otherLinkCollector = { link ->
+                                synchronized(emitLock) { bufferedOtherLinks.add(link) }
+                            }
+                        )
                     }
                 }
             }.awaitAll()
         }
 
-        logD(TAG) { "loadLinks: KẾT THÚC - loaded=${loaded.get()} cho episodeIds=$episodeIds" }
+        // Flush buffered FE links (highest quality first) AFTER all HY links, then Backup/other links.
+        val feToEmit = synchronized(emitLock) { bufferedFeLinks.sortedByDescending { it.quality } }
+        val otherToEmit = synchronized(emitLock) { bufferedOtherLinks.sortedByDescending { it.quality } }
+        for (link in feToEmit) {
+            callback(link)
+        }
+        for (link in otherToEmit) {
+            callback(link)
+        }
+
+        logD(TAG) { "loadLinks: KẾT THÚC - loaded=${loaded.get()} (fe=${feToEmit.size}, other=${otherToEmit.size}) cho episodeIds=$episodeIds" }
         return loaded.get()
     }
+
+    private data class StreamLoadOutcome(
+        val loaded: Boolean,
+        val isHydrax: Boolean,
+        val feWarmUrl: String? = null,
+        val feWarmHeaders: Map<String, String>? = null
+    )
 
     /** Tải toàn bộ server (FE/HY/...) của một episode, chạy song song với nhau. */
     private suspend fun loadEpisodeStreams(
@@ -1606,15 +2122,10 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
         referer: String,
         loaded: AtomicBoolean,
         subtitleCallback: (SubtitleFile) -> Unit,
-        callback: (ExtractorLink) -> Unit
+        hyCallback: (ExtractorLink) -> Unit,
+        feLinkCollector: (ExtractorLink) -> Unit,
+        otherLinkCollector: (ExtractorLink) -> Unit
     ) {
-        // SỬA LỖI (structured concurrency): dùng catchNonCancellation() thay vì
-        // "catch (e: Exception)" trần — xem ghi chú đầy đủ tại khai báo hàm helper ở đầu
-        // file. Quan trọng nhất cho hàm này vì nó luôn được gọi bên trong
-        // withTimeoutOrNull(25_000) ở loadLinks(): nếu lỗi mạng thật sự xảy ra CÙNG LÚC
-        // timeout kích hoạt, catch trần trước đây có thể vô tình nuốt luôn tín hiệu hủy
-        // do timeout gửi xuống, khiến coroutine (và bất kỳ awaitAll() con nào bên trong)
-        // không dừng đúng lúc như kỳ vọng.
         catchNonCancellation({
             logD(TAG) { "loadEpisodeStreams: episodeId=$episodeId gọi watch-info API" }
             val watchResponse: ApiWatchResponse? = fetchWatchResponseSingleFlight(episodeId)
@@ -1625,24 +2136,44 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
             }
             logD(TAG) { "loadEpisodeStreams: episodeId=$episodeId nhận được ${streams.size} stream(s): ${streams.map { it.server_name to it.player_type }}" }
 
+            val hasHydraxInEpisode = streams.any { !it.url.isNullOrBlank() && HydraxExtractor.isHydraxUrl(it.url) }
+            val feActivelyPreferred = FeHlsEngine.lastActiveAtMs > 0L &&
+                FeHlsEngine.lastActiveAtMs > HydraxInterceptor.lastActiveAtMs
+            // When HY is present and preferred (#1), skip multi-MB FE .ts warm-up so HY startup
+            // keeps 100% Wi-Fi bandwidth; still warm tiny FE .m3u8 playlists + DNS for instant switch!
+            val shouldWarmFeSegments = !hasHydraxInEpisode || feActivelyPreferred
+
             val seenSubtitles = java.util.Collections.newSetFromMap(
                 java.util.concurrent.ConcurrentHashMap<String, Boolean>()
             )
-            val episodeLoaded = coroutineScope {
+            val outcomes = coroutineScope {
                 streams.map { stream ->
-                    async { loadSingleStream(stream, referer, loaded, seenSubtitles, subtitleCallback, callback) }
-                }.awaitAll().any { it }
+                    async {
+                        loadSingleStream(
+                            stream = stream,
+                            referer = referer,
+                            loaded = loaded,
+                            seenSubtitles = seenSubtitles,
+                            shouldWarmFeSegments = shouldWarmFeSegments,
+                            subtitleCallback = subtitleCallback,
+                            hyCallback = hyCallback,
+                            feLinkCollector = feLinkCollector,
+                            otherLinkCollector = otherLinkCollector
+                        )
+                    }
+                }.awaitAll()
             }
-            logD(TAG) { "loadEpisodeStreams: episodeId=$episodeId hoàn tất, episodeLoaded=$episodeLoaded" }
+            val episodeLoaded = outcomes.any { it.loaded }
+            val hyLoaded = outcomes.any { it.isHydrax && it.loaded }
+            // If HY was expected but failed, immediately trigger seg0 warm-up for the top FE link!
+            if (hasHydraxInEpisode && !hyLoaded && !shouldWarmFeSegments) {
+                val topFe = outcomes.firstOrNull { !it.isHydrax && it.feWarmUrl != null && it.feWarmHeaders != null }
+                if (topFe?.feWarmUrl != null && topFe.feWarmHeaders != null) {
+                    FeHlsEngine.warmUpUrlAsync(topFe.feWarmUrl, topFe.feWarmHeaders, warmSegments = true)
+                }
+            }
+            logD(TAG) { "loadEpisodeStreams: episodeId=$episodeId hoàn tất, episodeLoaded=$episodeLoaded, hyLoaded=$hyLoaded" }
 
-            // Báo "đã xem" lên hệ thống DCC chỉ khi thực sự lấy được ít nhất 1 link
-            // phát cho episode này (tránh cộng điểm cho tập lỗi/rỗng).
-            //
-            // HIỆU NĂNG: chạy nền (backgroundScope.launch, không await) thay vì chờ
-            // tuần tự — markEpisodeWatched() là "best effort" (đã tự nuốt lỗi bên
-            // trong), người dùng đã có link phát rồi nên không có lý do gì để loadLinks()
-            // phải trì hoãn trả về (và do đó trì hoãn việc player bắt đầu phát) chỉ để
-            // chờ 1 request ghi log lịch sử xem hoàn tất.
             if (episodeLoaded) {
                 backgroundScope.launch { markEpisodeWatched(episodeId) }
             }
@@ -1652,20 +2183,23 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
         })
     }
 
-    /** Tải một server/stream đơn lẻ (FE hoặc HY) và forward link/subtitle qua callback. */
+    /** Tải một server/stream đơn lẻ (HY, FE tách chất lượng, hoặc Backup/External) và thu gom link theo tier. */
     private suspend fun loadSingleStream(
         stream: Stream,
         referer: String,
         loaded: AtomicBoolean,
         seenSubtitles: MutableSet<String>,
+        shouldWarmFeSegments: Boolean,
         subtitleCallback: (SubtitleFile) -> Unit,
-        callback: (ExtractorLink) -> Unit
-    ): Boolean {
+        hyCallback: (ExtractorLink) -> Unit,
+        feLinkCollector: (ExtractorLink) -> Unit,
+        otherLinkCollector: (ExtractorLink) -> Unit
+    ): StreamLoadOutcome {
         val url = stream.url
         logD(TAG) { "loadSingleStream: server=${stream.server_name} player_type=${stream.player_type} url=$url" }
         if (url == null || url.isBlank()) {
             logW(TAG) { "loadSingleStream: bỏ qua server=${stream.server_name} vì url rỗng/null" }
-            return false
+            return StreamLoadOutcome(loaded = false, isHydrax = false)
         }
 
         suspend fun forwardSubtitles() {
@@ -1677,16 +2211,9 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
             }
         }
 
-        // Server "HY" (Hydrax/Abyss.to) không trả về m3u8 thật, mà là một trang embed
-        // chứa metadata mã hóa AES-CTR (xem HydraxExtractor.kt). Phải đi qua
-        // HydraxExtractor + HydraxInterceptor thay vì coi url là m3u8 trực tiếp.
+        // Tier 0: Server "HY" (Hydrax/Abyss.to) — emitted live immediately so HY always tops the list.
         if (HydraxExtractor.isHydraxUrl(url)) {
             logD(TAG) { "loadSingleStream: server=${stream.server_name} nhận diện là HY (Hydrax), gọi HydraxExtractor.getLinks" }
-            // SỬA LỖI (structured concurrency): xem ghi chú tại catchNonCancellation() —
-            // giữ nguyên tín hiệu hủy (timeout/sibling lỗi trong awaitAll) thay vì để
-            // catch trần nuốt mất, đặc biệt quan trọng vì HydraxExtractor.getLinks() có
-            // thể tự thực hiện tới 2 lần gọi mạng tuần tự (retry 1 lần trong
-            // fetchMp4Metadata), là nhánh dễ vượt quá ngân sách thời gian cho phép nhất.
             val hyLoaded = catchNonCancellation({
                 val hydraxLinks = HydraxExtractor.getLinks(
                     streamUrl = url,
@@ -1694,92 +2221,126 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
                     serverName = stream.server_name,
                     referer = referer
                 )
-                hydraxLinks.forEach { callback(it) }
+                hydraxLinks.forEach { hyCallback(it) }
                 logD(TAG) { "loadSingleStream: server=${stream.server_name} HY trả về ${hydraxLinks.size} link" }
                 hydraxLinks.isNotEmpty()
             }, onError = { e ->
                 Log.e(TAG, "loadSingleStream: server=${stream.server_name} HY LỖI: ${e.message}", e)
-                false // bỏ qua lỗi riêng của HY, không chặn các server khác
+                false
             })
             if (hyLoaded) loaded.set(true)
             forwardSubtitles()
-            return hyLoaded
+            return StreamLoadOutcome(loaded = hyLoaded, isHydrax = true)
         }
 
         // External iframe embeds (Google Drive, YouTube, etc.) delegate to CloudStream's extractors
-        // instead of failing as invalid M3U8 playlists.
+        // and collect into Tier 2 so they never appear above HY or FE.
         val isExternalEmbed = url.contains("drive.google.com", ignoreCase = true) ||
             url.contains("youtube.com", ignoreCase = true) ||
             url.contains("youtu.be", ignoreCase = true)
         if (isExternalEmbed) {
             val extracted = catchNonCancellation({
-                loadExtractor(url, referer, subtitleCallback, callback)
+                withTimeoutOrNull(EXTERNAL_EXTRACTOR_TIMEOUT_MS) {
+                    loadExtractor(url, referer, subtitleCallback) { extLink ->
+                        otherLinkCollector(extLink)
+                    }
+                } ?: false
             }, onError = { e ->
                 logW(TAG) { "loadSingleStream: server=${stream.server_name} external extractor lỗi: ${e.message}" }
                 false
             })
             if (extracted) loaded.set(true)
             forwardSubtitles()
-            return extracted
+            return StreamLoadOutcome(loaded = extracted, isHydrax = false)
         }
 
-        // Direct MP4 streams bypass HLS preflight cleanly.
         val isDirectMp4 = url.substringBefore('?').endsWith(".mp4", ignoreCase = true)
         val parsedQuality = parseStreamQuality(stream.quality) ?: Qualities.Unknown.value
+        val tier = streamServerTier(url, stream.server_name)
+        val collector = if (tier <= 1) feLinkCollector else otherLinkCollector
+        val serverDisplayName = stream.server_name?.takeIf { it.isNotBlank() } ?: name
 
-        // Chấp nhận mọi server có URL hợp lệ (FE, Backup, ...).
-        logD(TAG) { "loadSingleStream: server=${stream.server_name} nhận diện là FE/khác (mp4=$isDirectMp4 quality=$parsedQuality)" }
+        logD(TAG) { "loadSingleStream: server=$serverDisplayName nhận diện là FE/HLS (mp4=$isDirectMp4 quality=$parsedQuality tier=$tier)" }
 
         val headers = buildFeHeaders(url, referer)
-        if (headers.containsKey("Origin")) {
-            logD(TAG) { "loadSingleStream: server=${stream.server_name} nhận diện url vlogphim.net, thêm Origin=${headers["Origin"]}" }
-        }
-
-        // Zero-blocking FE startup:
-        // - Cold session (neither URL nor host cookie cached yet): run a single fast preflight to
-        //   capture Set-Cookie + warm playlist/seg0.
-        // - Warm host (Episode 2+, replay, or preloaded next ep): skip blocking preflight (0ms!)
-        //   and trigger single-flight async warm-up so ExoPlayer launches immediately and joins it.
         var cookieHeader: String? = feCookieGet(url) ?: feHostCookieGet(url)
+        if (!cookieHeader.isNullOrEmpty()) {
+            headers["Cookie"] = cookieHeader
+        }
         var preflightOk = false
         var preflightPlaylistText: String? = null
         var preflightFinalUrl: String = url
-        if (!isDirectMp4 && cookieHeader == null) catchNonCancellation({
-            val preflight = app.get(
-                url,
-                headers = headers,
-                interceptor = interceptor,
-                timeout = 5
-            )
-            preflight.okhttpResponse.use { okResp ->
-                preflightFinalUrl = okResp.request.url.toString()
-                val contentType = okResp.header("Content-Type") ?: ""
-                val setCookies = FeHlsPure.collectRedirectSetCookies(okResp)
-                if (setCookies.isNotEmpty()) {
-                    cookieHeader = FeHlsPure.mergeCookieHeader(cookieHeader, setCookies)
-                    logD(TAG) { "loadSingleStream: server=${stream.server_name} nhận ${setCookies.size} Set-Cookie" }
+
+        if (!isDirectMp4) {
+            // 1. 0ms RAM cache hit (from 85% next-ep preload, replay, or earlier warm-up).
+            val cachedEntry = FeHlsEngine.getCachedPlaylistEntry(url)
+            if (cachedEntry != null) {
+                preflightPlaylistText = cachedEntry.text
+                preflightFinalUrl = cachedEntry.finalUrl
+                if (!cachedEntry.mergedCookies.isNullOrEmpty()) {
+                    cookieHeader = cachedEntry.mergedCookies
+                    headers["Cookie"] = cachedEntry.mergedCookies
                 }
-                if (okResp.isSuccessful) {
-                    val declaredLen = okResp.body.contentLength()
-                    if (declaredLen <= 512L * 1024L) {
-                        val candidate = runCatching {
-                            val src = okResp.body.source()
-                            if (src.request(512L * 1024L + 1L)) null else src.readUtf8()
-                        }.getOrNull()
-                        if (candidate != null && candidate.trimStart().startsWith("#EXTM3U")) {
-                            preflightPlaylistText = candidate
-                        } else if (Log.isLoggable(TAG, Log.DEBUG) && candidate != null) {
-                            logW(TAG) { "loadSingleStream: server=${stream.server_name} PREFLIGHT không bắt đầu bằng '#EXTM3U' (ct=$contentType)" }
-                        }
+            } else if (cookieHeader != null) {
+                // 2. Warm host cookie (Ep 2+): fast single-flight HTTP/2 fetch via FeHlsEngine pool
+                // so we always get the master playlist to split FE into individual qualities (1080p/720p/480p/360p).
+                val fastEntry = catchNonCancellation({
+                    withContext(Dispatchers.IO) {
+                        FeHlsEngine.fetchPlaylistSync(url, HashMap(headers))
                     }
-                    preflightOk = true
-                } else if (setCookies.isNotEmpty()) {
-                    preflightOk = true
+                }, onError = { null })
+                if (fastEntry != null) {
+                    preflightPlaylistText = fastEntry.text
+                    preflightFinalUrl = fastEntry.finalUrl
+                    if (!fastEntry.mergedCookies.isNullOrEmpty()) {
+                        cookieHeader = fastEntry.mergedCookies
+                        headers["Cookie"] = fastEntry.mergedCookies
+                        preflightOk = true
+                    }
                 }
             }
-        }, onError = { e ->
-            logW(TAG) { "loadSingleStream: server=${stream.server_name} PREFLIGHT LỖI khi kiểm tra url=$url: ${e.message}" }
-        })
+
+            // 3. Cold session (no host cookie yet) OR fast fetch failed (e.g. expired CF cookie):
+            // run single preflight through CloudflareKiller to solve CF + capture Set-Cookie + master m3u8.
+            if (preflightPlaylistText == null) {
+                catchNonCancellation({
+                    val preflight = app.get(
+                        url,
+                        headers = headers,
+                        interceptor = interceptor,
+                        timeout = 5
+                    )
+                    preflight.okhttpResponse.use { okResp ->
+                        preflightFinalUrl = okResp.request.url.toString()
+                        val contentType = okResp.header("Content-Type") ?: ""
+                        val setCookies = FeHlsPure.collectRedirectSetCookies(okResp)
+                        if (setCookies.isNotEmpty()) {
+                            cookieHeader = FeHlsPure.mergeCookieHeader(cookieHeader, setCookies)
+                            logD(TAG) { "loadSingleStream: server=$serverDisplayName nhận ${setCookies.size} Set-Cookie" }
+                        }
+                        if (okResp.isSuccessful) {
+                            val declaredLen = okResp.body.contentLength()
+                            if (declaredLen <= 512L * 1024L) {
+                                val candidate = runCatching {
+                                    val src = okResp.body.source()
+                                    if (src.request(512L * 1024L + 1L)) null else src.readUtf8()
+                                }.getOrNull()
+                                if (candidate != null && FeHlsPure.isM3u8Playlist(candidate)) {
+                                    preflightPlaylistText = candidate
+                                } else if (Log.isLoggable(TAG, Log.DEBUG) && candidate != null) {
+                                    logW(TAG) { "loadSingleStream: server=$serverDisplayName PREFLIGHT không bắt đầu bằng '#EXTM3U' (ct=$contentType)" }
+                                }
+                            }
+                            preflightOk = true
+                        } else if (setCookies.isNotEmpty()) {
+                            preflightOk = true
+                        }
+                    }
+                }, onError = { e ->
+                    logW(TAG) { "loadSingleStream: server=$serverDisplayName PREFLIGHT LỖI khi kiểm tra url=$url: ${e.message}" }
+                })
+            }
+        }
 
         if (preflightOk) {
             val cookieVal = cookieHeader ?: ""
@@ -1791,48 +2352,76 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
             headers["Cookie"] = resolvedCookie
         }
 
-        val cachedPlaylistForQuality = preflightPlaylistText ?: if (!isDirectMp4) FeHlsEngine.getCachedPlaylistText(url) else null
-        val effectiveQuality = if (parsedQuality != Qualities.Unknown.value) {
-            parsedQuality
-        } else {
-            cachedPlaylistForQuality?.let { FeHlsPure.parseMasterMaxHeight(it) } ?: Qualities.Unknown.value
-        }
-
-        // Kick off background variant playlist & segment 0+1 warm-up while ExoPlayer initializes.
+        val resolvedPlaylistText = preflightPlaylistText
+        // Kick off background variant media playlist caching (+ seg0/seg1 warm-up when FE is primary/active).
         if (!isDirectMp4) {
-            val preflightText = preflightPlaylistText
-            if (preflightText != null) {
+            if (resolvedPlaylistText != null) {
                 FeHlsEngine.warmUpFromPlaylist(
                     playlistUrl = url,
-                    playlistText = preflightText,
+                    playlistText = resolvedPlaylistText,
                     playlistHeaders = HashMap(headers),
-                    warmSegments = true,
+                    warmSegments = shouldWarmFeSegments,
                     finalUrl = preflightFinalUrl
                 )
             } else {
-                FeHlsEngine.warmUpUrlAsync(url, HashMap(headers), warmSegments = true)
+                FeHlsEngine.warmUpUrlAsync(url, HashMap(headers), warmSegments = shouldWarmFeSegments)
             }
         }
 
-        val feLoaded = catchNonCancellation({
-            val linkType = if (isDirectMp4) ExtractorLinkType.VIDEO else ExtractorLinkType.M3U8
-            val link = newExtractorLink(name, stream.server_name ?: name, url, linkType) {
-                this.referer = referer
-                this.headers = headers
-                this.quality = effectiveQuality
-            }
+        // Split FE HLS master playlists into separate quality ExtractorLinks (1080p/720p/480p/360p)
+        // matching HY, unless RFC 8216 external audio groups require keeping the master playlist intact.
+        val splitVariants = if (!isDirectMp4 && resolvedPlaylistText != null) {
+            val parsed = FeHlsPure.parseMasterPlaylistVariantInfos(resolvedPlaylistText, preflightFinalUrl)
+            if (parsed.isNotEmpty() && parsed.none { it.hasSeparateAudio }) parsed else emptyList()
+        } else {
+            emptyList()
+        }
 
-            logD(TAG) { "loadSingleStream: server=${stream.server_name} link $linkType, gửi callback" }
-            callback(link)
-            true
+        val feLoaded = catchNonCancellation({
+            if (splitVariants.isNotEmpty()) {
+                for (variant in splitVariants) {
+                    val variantHeaders = buildFeHeaders(variant.url, referer, resolvedCookie)
+                    // Only inherit top-level stream.quality for single-variant master playlists;
+                    // multi-variant playlists must never mislabel an unknown lower tier as 1080p!
+                    val variantQuality = variant.height ?: if (splitVariants.size == 1) parsedQuality else Qualities.Unknown.value
+                    val link = newExtractorLink(name, serverDisplayName, variant.url, ExtractorLinkType.M3U8) {
+                        this.referer = referer
+                        this.headers = variantHeaders
+                        this.quality = variantQuality
+                    }
+                    collector(link)
+                }
+                logD(TAG) { "loadSingleStream: server=$serverDisplayName tách thành ${splitVariants.size} chất lượng FE: ${splitVariants.map { it.height }}" }
+                true
+            } else {
+                val effectiveQuality = if (parsedQuality != Qualities.Unknown.value) {
+                    parsedQuality
+                } else {
+                    resolvedPlaylistText?.let { FeHlsPure.parseMasterMaxHeight(it) } ?: Qualities.Unknown.value
+                }
+                val linkType = if (isDirectMp4) ExtractorLinkType.VIDEO else ExtractorLinkType.M3U8
+                val link = newExtractorLink(name, serverDisplayName, url, linkType) {
+                    this.referer = referer
+                    this.headers = headers
+                    this.quality = effectiveQuality
+                }
+                logD(TAG) { "loadSingleStream: server=$serverDisplayName link $linkType (quality=$effectiveQuality)" }
+                collector(link)
+                true
+            }
         }, onError = { e ->
-            Log.e(TAG, "loadSingleStream: server=${stream.server_name} FE LỖI: ${e.message}", e)
+            Log.e(TAG, "loadSingleStream: server=$serverDisplayName FE LỖI: ${e.message}", e)
             false
         })
 
         if (feLoaded) loaded.set(true)
         forwardSubtitles()
-        return feLoaded
+        return StreamLoadOutcome(
+            loaded = feLoaded,
+            isHydrax = false,
+            feWarmUrl = if (!isDirectMp4 && feLoaded) url else null,
+            feWarmHeaders = if (!isDirectMp4 && feLoaded) HashMap(headers) else null
+        )
     }
 
     /**
@@ -1851,367 +2440,10 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
         return feVideoInterceptor
     }
 
-    // Reusable interceptor instance for FE/nonprofit.asia streams (avoids per-link lambda allocation).
+    // Reusable interceptor instance for FE/nonprofit.asia streams (delegates to decoupled helper).
     private val feVideoInterceptor = Interceptor { chain ->
-            var request = chain.request()
-
-            // SỬA LỖI (root cause thật sự của "Sorry, you have been blocked" trên CDN
-            // segment): loadSingleStream() gắn cứng header "authority" = host của
-            // pl.vlogphim.net (domain playlist gốc) + "Origin" = referer vào toàn bộ
-            // ExtractorLink. Cloudstream/OkHttp áp các header này cho MỌI request phái
-            // sinh từ cùng player session, kể cả các request tới segment nằm trên domain
-            // HOÀN TOÀN KHÁC (cdn4.nonprofit.asia, cdn6.nonprofit.asia...) được liệt kê
-            // bên trong sub-playlist m3u8. Hệ quả: request tới CDN segment mang header
-            // "authority: pl.vlogphim.net" không khớp Host thật (nonprofit.asia) — bị
-            // Cloudflare trên CDN đó coi là request giả mạo/bất thường và trả về trang
-            // chặn "Sorry, you have been blocked" (đã xác nhận qua ảnh chụp thực tế),
-            // với Content-Type bị đội lốt "image/png" khiến trước đây bị hiểu lầm là ảnh
-            // PNG thật. Sửa: nếu host thật của request KHÁC domain mà header
-            // "authority"/"Origin" đang trỏ tới, loại bỏ 2 header đó (để OkHttp tự set
-            // đúng theo Host thật) trước khi cho request đi tiếp.
-            val requestHost = request.url.host
-            val authorityHeader = request.header("authority")
-            val originHeader = request.header("Origin")
-            val isNonprofit = FeHlsPure.isNonprofitCdnUrl(request.url.toString())
-            if ((authorityHeader != null && !authorityHeader.equals(requestHost, ignoreCase = true)) ||
-                (isNonprofit && originHeader != null)
-            ) {
-                logD(TAG) { "getVideoInterceptor: dọn header authority/Origin lệch domain cho host=$requestHost" }
-                request = request.newBuilder()
-                    .removeHeader("authority")
-                    .removeHeader("Origin")
-                    .build()
-            }
-
-            // 1. Zero-RTT RAM cache hit for preflighted/pre-warmed .m3u8 playlists.
-            FeHlsEngine.getCachedPlaylistResponse(request)?.let { cachedPlaylistResp ->
-                StreamHealthStats.segmentsSeen.incrementAndGet()
-                return@Interceptor cachedPlaylistResp
-            }
-
-            // 2. Accelerated FE HLS segment path: RAM cache hit (instant seek), progressive in-flight
-            // prefetch join, or urgent progressive streaming with parallel lookahead + cancel-on-seek.
-            if (isNonprofit) {
-                FeHlsEngine.serveSegmentOrNull(request)?.let { acceleratedResp ->
-                    StreamHealthStats.segmentsSeen.incrementAndGet()
-                    StreamHealthStats.maybeLogSummary(TAG)
-                    return@Interceptor acceleratedResp
-                }
-            }
-
-            val interceptorStartMs = System.currentTimeMillis()
-            StreamHealthStats.segmentsSeen.incrementAndGet()
-
-            // THÔNG LƯỢNG (throughput) THEO TỪNG CDN CON: log riêng thời gian chain.proceed()
-            // (thời gian mạng thật, bao gồm cả thời gian server phản hồi header — KHÔNG tính
-            // thời gian đọc body vì response ở đây mới chỉ có header) và host thật
-            // (cdn1..cdn7.nonprofit.asia) để so sánh: nếu 1 CDN con cụ thể luôn chậm hơn hẳn
-            // hoặc hay timeout hơn các CDN khác, sẽ lộ ra qua việc lọc log theo "cdnHost=".
-            val proceedStartMs = System.currentTimeMillis()
-            var response = chain.proceed(request)
-            // Fast single retry for transient CDN edge errors (429/502/503/504) on idempotent GETs.
-            if (isTransientHttpCode(response.code) && request.method.equals("GET", ignoreCase = true)) {
-                val failedCode = response.code
-                response.close()
-                StreamHealthStats.transientRetries.incrementAndGet()
-                logW(TAG) { "getVideoInterceptor: HTTP $failedCode từ host=${request.url.host}, retry nhanh 1 lần sau 120ms" }
-                try {
-                    Thread.sleep(120L)
-                } catch (_: InterruptedException) {
-                    Thread.currentThread().interrupt()
-                    throw IOException("Interrupted during FE retry")
-                }
-                response = chain.proceed(request)
-            }
-            val proceedMs = System.currentTimeMillis() - proceedStartMs
-            val requestUrl = request.url.toString()
-            val cdnHost = request.url.host
-
-            // CHẨN ĐOÁN (log tổng quát): trước đây interceptor chỉ log khi request khớp
-            // cdnFixRegex (domain "nonprofit.asia"), nên nếu segment video thật sự nằm
-            // trên MỘT DOMAIN KHÁC (vd. chính pl.vlogphim.net khi resolve URL tương đối
-            // "/m3u8/<hash>/<token>" từ master playlist), request đó lọt qua hoàn toàn
-            // không để lại log nào — trông như "im lặng" dù player vẫn đang gọi mạng thật.
-            // Log 1 dòng ngắn cho MỌI request đi qua interceptor này (không lọc domain)
-            // để luôn thấy được domain/host thật ExoPlayer đang gọi khi phát, tách biệt
-            // khỏi khối xử lý "fix" bên dưới (vẫn chỉ chạy cho nonprofit.asia như cũ).
-            logD(TAG) { "getVideoInterceptor: request qua đây -> host=${request.url.host} path=${request.url.encodedPath} HTTP code=${response.code} Content-Type=${response.header("Content-Type")}" }
-
-            // Index any non-cached playlist (.m3u8) passing through (redirect-safe) so master
-            // playlists and adaptive bitrate switches get full lookahead prefetch & cancel-on-seek.
-            val contentType = response.header("Content-Type") ?: ""
-            if (response.isSuccessful &&
-                (contentType.contains("mpegurl", ignoreCase = true) || requestUrl.contains("/m3u8/"))
-            ) {
-                runCatching {
-                    response.body.source().peek().use { peekedSource ->
-                        if (!peekedSource.request(512L * 1024L + 1L)) {
-                            val playlistText = peekedSource.readUtf8()
-                            if (playlistText.trimStart().startsWith("#EXTM3U")) {
-                                val finalUrl = response.request.url.toString()
-                                val reqHdrs = LinkedHashMap<String, String>(8)
-                                for (i in 0 until request.headers.size) {
-                                    reqHdrs[request.headers.name(i)] = request.headers.value(i)
-                                }
-                                FeHlsEngine.warmUpFromPlaylist(
-                                    playlistUrl = requestUrl,
-                                    playlistText = playlistText,
-                                    playlistHeaders = reqHdrs,
-                                    warmSegments = true,
-                                    finalUrl = finalUrl
-                                )
-                            }
-                        }
-                    }
-                }.onFailure { e ->
-                    logW(TAG) { "getVideoInterceptor: url=$requestUrl không index được playlist: ${e.message}" }
-                }
-            }
-
-            if (!isNonprofit || !response.isSuccessful) {
-                return@Interceptor response
-            }
-
-            logD(TAG) { "getVideoInterceptor: nonprofit.asia CDN pass-through, cdnHost=$cdnHost url=$requestUrl HTTP code=${response.code} Content-Type=${response.header("Content-Type")} Content-Length=${response.header("Content-Length")} thời gian proceed=${proceedMs}ms" }
-            StreamHealthStats.recordCdnProceed(cdnHost, proceedMs)
-
-            val body = response.body
-            val originalLength = body.contentLength()
-
-            try {
-                // ZERO-COPY O(1) FAST-PATH:
-                // Instead of blocking for 64 KiB + copying a ByteArray + scanning 22,610 bytes on
-                // every segment, check unwrapped TS (offset 0, 377B) or the last known PNG-wrapper
-                // offset for this CDN host (typically 22,610 -> waits only 22.4 KiB, 0B allocated,
-                // 3 byte checks). Falls back to the full 64 KiB scan only on mismatch.
-                val source = body.source()
-                val learnedOffset = lastGoodOffsetByHost[cdnHost]
-                val expectedOffset = learnedOffset ?: EXPECTED_TS_OFFSET
-                var offset = -1
-                var peekedBytesArray: ByteArray? = null
-                var peekedBytes = 0L
-
-                val peeked = source.peek()
-                try {
-                    // Check raw unwrapped MPEG-TS (needs only 377 bytes)
-                    val hasMinSync = peeked.request(TS_PACKET_SIZE * 2L + 1L)
-                    val pBuf = peeked.buffer
-                    if (hasMinSync &&
-                        pBuf[0L] == 0x47.toByte() &&
-                        pBuf[TS_PACKET_SIZE.toLong()] == 0x47.toByte() &&
-                        pBuf[TS_PACKET_SIZE * 2L] == 0x47.toByte()
-                    ) {
-                        offset = 0
-                        peekedBytes = pBuf.size
-                        StreamHealthStats.fastPathHits.incrementAndGet()
-                    } else if (expectedOffset > 0 && hasPngMagicBuffer(pBuf)) {
-                        val needed = expectedOffset.toLong() + TS_PACKET_SIZE * 2L + 1L
-                        if (peeked.request(needed) &&
-                            pBuf[expectedOffset.toLong()] == 0x47.toByte() &&
-                            pBuf[expectedOffset.toLong() + TS_PACKET_SIZE] == 0x47.toByte() &&
-                            pBuf[expectedOffset.toLong() + TS_PACKET_SIZE * 2L] == 0x47.toByte()
-                        ) {
-                            offset = expectedOffset
-                            peekedBytes = needed
-                            StreamHealthStats.fastPathHits.incrementAndGet()
-                        } else if (originalLength > expectedOffset.toLong() &&
-                            originalLength < needed &&
-                            peeked.request(originalLength) &&
-                            FeHlsPure.hasValidShortPngWrappedTsBuffer(
-                                pBuf, expectedOffset, originalLength, isKnownHostOffset = (learnedOffset != null)
-                            )
-                        ) {
-                            offset = expectedOffset
-                            peekedBytes = originalLength
-                            StreamHealthStats.fastPathHits.incrementAndGet()
-                        }
-                    }
-
-                    // Slow path: expand peek to full 64 KiB and run complete scan.
-                    if (offset < 0) {
-                        StreamHealthStats.fullScanHits.incrementAndGet()
-                        peeked.request(TS_SYNC_PEEK_BYTES)
-                        val availToCopy = minOf(pBuf.size, TS_SYNC_PEEK_BYTES)
-                        val arr = pBuf.readByteArray(availToCopy)
-                        peekedBytesArray = arr
-                        peekedBytes = arr.size.toLong()
-
-                        if (peekedBytes < TS_SYNC_PEEK_BYTES) {
-                            StreamHealthStats.peekShort.incrementAndGet()
-                            logW(TAG) { "getVideoInterceptor: PEEK_SHORT cdnHost=$cdnHost url=$requestUrl chỉ peek được $peekedBytes/$TS_SYNC_PEEK_BYTES byte" }
-                        }
-                        val hasPngMagic = arr.size >= PNG_MAGIC.size &&
-                            PNG_MAGIC.indices.all { arr[it] == PNG_MAGIC[it] }
-                        if (!hasPngMagic && peekedBytes > 0) {
-                            StreamHealthStats.badMagic.incrementAndGet()
-                            logW(TAG) { "getVideoInterceptor: PEEK_BAD_MAGIC cdnHost=$cdnHost url=$requestUrl 8 byte đầu=[${(0 until minOf(8, arr.size)).joinToString(" ") { "%02x".format(arr[it]) }}]" }
-                        }
-                        offset = findMpegTsOffset(arr)
-                        val effectiveTotal = if (originalLength > 0L) originalLength else arr.size.toLong()
-                        if (offset < 0 && effectiveTotal in 200L until TS_SYNC_PEEK_BYTES) {
-                            offset = FeHlsPure.detectShortTrailingTsOffset(
-                                arr, arr.size, expectedOffset, effectiveTotal, isKnownHostOffset = (learnedOffset != null)
-                            )
-                        }
-                        if (offset > 0) {
-                            lastGoodOffsetByHost[cdnHost] = offset
-                        }
-                    }
-                } finally {
-                    peeked.close()
-                }
-
-                logD(TAG) {
-                    val sampleHex = peekedBytesArray?.let { arr ->
-                        (0 until minOf(16, arr.size)).joinToString(" ") { "%02x".format(arr[it]) }
-                    } ?: "fast-path"
-                    "getVideoInterceptor: nonprofit.asia cdnHost=$cdnHost url=$requestUrl peeked=$peekedBytes hex=[$sampleHex] offset=$offset"
-                }
-                StreamHealthStats.nonprofitSegments.incrementAndGet()
-                if (offset > 0) {
-                    StreamHealthStats.offsetFoundFirstPeek.incrementAndGet()
-                    StreamHealthStats.recordOffset(offset)
-                    if (offset != EXPECTED_TS_OFFSET) {
-                        logW(TAG) { "getVideoInterceptor: OFFSET_MISMATCH cdnHost=$cdnHost url=$requestUrl offset=$offset KHÁC $EXPECTED_TS_OFFSET" }
-                    }
-                } else if (offset == 0) {
-                    StreamHealthStats.offsetZero.incrementAndGet()
-                }
-                if (offset < 0) {
-                    val arr = peekedBytesArray ?: ByteArray(0)
-                    val asIso = String(arr, Charsets.ISO_8859_1)
-                    val looksLikeCloudflareBlock = CLOUDFLARE_BLOCK_MARKERS.any {
-                        asIso.contains(it, ignoreCase = true)
-                    }
-                    if (looksLikeCloudflareBlock) {
-                        StreamHealthStats.cloudflareBlockSuspected.incrementAndGet()
-                        Log.e(TAG, "getVideoInterceptor: nonprofit.asia url=$requestUrl NGHI VẤN đây là TRANG CHẶN CLOUDFLARE giả dạng Content-Type image/png (tìm thấy chuỗi 'cloudflare'/'blocked'/'<html' trong $peekedBytes byte đầu) -> KHÔNG PHẢI segment video thật, cần xử lý challenge Cloudflare thay vì tìm sync-byte")
-                    } else {
-                        logW(TAG) { "getVideoInterceptor: nonprofit.asia url=$requestUrl KHÔNG tìm thấy byte đồng bộ MPEG-TS (0x47) trong $peekedBytes byte đầu, cũng KHÔNG có dấu hiệu trang chặn Cloudflare -> thử fallback OkHttp thuần" }
-                    }
-
-                    if (!looksLikeCloudflareBlock) {
-                        StreamHealthStats.fallbackTriggered.incrementAndGet()
-                        val fallbackResult = runCatching {
-                            val fallbackClient = fallbackOkHttpClient
-                            val fallbackReqBuilder = Request.Builder()
-                                .url(requestUrl)
-                                .header("Referer", request.header("Referer") ?: "")
-                                .header("Accept-Encoding", "identity")
-                                .header("Sec-Fetch-Dest", "video")
-                                .header("Sec-Fetch-Mode", "no-cors")
-                                .header("Sec-Fetch-Site", "cross-site")
-                            // Preserve Cookie and User-Agent so CDN hotlink/session checks pass on fallback.
-                            request.header("Cookie")?.let { fallbackReqBuilder.header("Cookie", it) }
-                            request.header("User-Agent")?.let { fallbackReqBuilder.header("User-Agent", it) }
-                            fallbackClient.newCall(fallbackReqBuilder.build()).execute().use { resp ->
-                                if (resp.isSuccessful) resp.body.bytes() else null
-                            }
-                        }
-                        val fallbackBytes = fallbackResult.getOrNull()
-                        if (fallbackBytes != null && fallbackBytes.isNotEmpty()) {
-                            var fallbackOffset = findMpegTsOffset(fallbackBytes)
-                            if (fallbackOffset < 0) {
-                                fallbackOffset = FeHlsPure.detectShortTrailingTsOffset(
-                                    fallbackBytes, fallbackBytes.size, expectedOffset,
-                                    fallbackBytes.size.toLong(), isKnownHostOffset = (learnedOffset != null)
-                                )
-                            }
-                            logD(TAG) {
-                                val fallbackHex = (0 until minOf(16, fallbackBytes.size)).joinToString(" ") { "%02x".format(fallbackBytes[it]) }
-                                "getVideoInterceptor: nonprofit.asia url=$requestUrl fallback trả về ${fallbackBytes.size} byte, hex=[$fallbackHex], offset=$fallbackOffset"
-                            }
-                            if (fallbackOffset >= 0) {
-                                if (fallbackOffset > 0) {
-                                    lastGoodOffsetByHost[cdnHost] = fallbackOffset
-                                }
-                                StreamHealthStats.fallbackSucceeded.incrementAndGet()
-                                logD(TAG) { "getVideoInterceptor: nonprofit.asia url=$requestUrl fallback THÀNH CÔNG, tìm thấy segment TS thật" }
-                                val trimmed = if (fallbackOffset > 0) {
-                                    fallbackBytes.copyOfRange(fallbackOffset, fallbackBytes.size)
-                                } else {
-                                    fallbackBytes
-                                }
-                                val fallbackBody = trimmed.toResponseBody(body.contentType())
-                                // Close the original response body before replacing it so its OkHttp socket is not leaked.
-                                body.close()
-                                StreamHealthStats.totalProcessingMs.addAndGet(System.currentTimeMillis() - interceptorStartMs)
-                                StreamHealthStats.maybeLogSummary(TAG)
-                                return@Interceptor response.newBuilder()
-                                    .header("Content-Length", trimmed.size.toString())
-                                    .body(fallbackBody)
-                                    .build()
-                            } else {
-                                StreamHealthStats.fallbackFailed.incrementAndGet()
-                                logW(TAG) { "getVideoInterceptor: nonprofit.asia url=$requestUrl fallback CŨNG không tìm được sync-byte -> giữ nguyên response gốc" }
-                            }
-                        } else {
-                            StreamHealthStats.fallbackFailed.incrementAndGet()
-                            logW(TAG) { "getVideoInterceptor: nonprofit.asia url=$requestUrl fallback thất bại hoặc rỗng (${fallbackResult.exceptionOrNull()?.message}), giữ nguyên response gốc" }
-                        }
-                    }
-                } else if (offset > 0) {
-                    source.skip(offset.toLong())
-
-                    // Zero-allocation 1-byte sync verification directly from Okio's already-buffered source.
-                    val verifyByte: Byte? = if (source.buffer.size >= 1L) {
-                        source.buffer[0L]
-                    } else {
-                        runCatching {
-                            if (source.request(1L)) source.buffer[0L] else null
-                        }.getOrNull()
-                    }
-                    if (verifyByte != null && verifyByte != 0x47.toByte()) {
-                        StreamHealthStats.offsetVerifyFailed.incrementAndGet()
-                        lastGoodOffsetByHost.remove(cdnHost)
-                        Log.e(TAG, "getVideoInterceptor: OFFSET_VERIFY_FAILED cdnHost=$cdnHost url=$requestUrl sau khi skip($offset) byte đầu tiên = 0x${"%02x".format(verifyByte.toInt() and 0xFF)} (mong đợi 0x47)")
-                    } else if (verifyByte == null) {
-                        logW(TAG) { "getVideoInterceptor: OFFSET_VERIFY_EOF cdnHost=$cdnHost url=$requestUrl sau khi skip($offset) không còn byte nào để verify" }
-                    } else {
-                        StreamHealthStats.offsetVerifyOk.incrementAndGet()
-                    }
-                }
-
-                val fixedLength = if (offset > 0 && originalLength > offset) {
-                    originalLength - offset
-                } else if (offset > 0 && originalLength >= 0) {
-                    -1L
-                } else {
-                    originalLength
-                }
-
-                val fixedBody = object : ResponseBody() {
-                    override fun contentType() = body.contentType()
-                    override fun contentLength() = fixedLength
-                    override fun source() = source
-                }
-
-                val responseBuilder = response.newBuilder().body(fixedBody)
-                // Đồng bộ header Content-Length với body thật sự trả về — tránh lệch giữa
-                // header (vẫn phản ánh kích thước gốc từ server) và dữ liệu thật (đã bị cắt
-                // bớt `offset` byte), có thể khiến client HTTP nghiêm ngặt xử lý sai/cắt cụt.
-                if (offset > 0) {
-                    if (fixedLength >= 0) {
-                        responseBuilder.header("Content-Length", fixedLength.toString())
-                    } else {
-                        responseBuilder.removeHeader("Content-Length")
-                    }
-                }
-                StreamHealthStats.totalProcessingMs.addAndGet(System.currentTimeMillis() - interceptorStartMs)
-                StreamHealthStats.maybeLogSummary(TAG)
-                val totalMs = System.currentTimeMillis() - interceptorStartMs
-                logD(TAG) { "getVideoInterceptor: THROUGHPUT cdnHost=$cdnHost offset=$offset contentLength=$fixedLength thời gian proceed=${proceedMs}ms tổng xử lý interceptor=${totalMs}ms" }
-                responseBuilder.build()
-            } catch (e: IOException) {
-                // Đọc/skip source thất bại giữa chừng (mạng gián đoạn): trả lỗi gốc cho
-                // player xử lý (retry/next server) thay vì làm crash luồng phát video.
-                StreamHealthStats.ioExceptions.incrementAndGet()
-                StreamHealthStats.totalProcessingMs.addAndGet(System.currentTimeMillis() - interceptorStartMs)
-                StreamHealthStats.maybeLogSummary(TAG)
-                Log.e(TAG, "getVideoInterceptor: nonprofit.asia cdnHost=$cdnHost url=$requestUrl IOException khi đọc/skip source: ${e.message}", e)
-                response
-            }
-        }
+        executeFeVideoInterceptor(chain, TAG) { fallbackOkHttpClient }
+    }
 
     // SỬA LỖI (build): Kotlin chỉ cho phép 1 companion object mỗi class — trước đây có
     // 2 khai báo "companion object" tách biệt (1 ẩn danh cho cdnFixRegex, 1 tên
@@ -2226,6 +2458,7 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
         // hợp lệ nhưng chậm, trong khi vẫn đủ chặt để không treo vô hạn khi 1 server thật
         // sự bị treo.
         const val EPISODE_TIMEOUT_MS = 35_000L
+        private const val EXTERNAL_EXTRACTOR_TIMEOUT_MS = 6_000L
 
         // Biên dịch 1 lần duy nhất cho toàn bộ vòng đời class thay vì mỗi lần gọi.
         private val apiJsPathRegex = Regex("/assets/[A-Za-z0-9._-]*[Aa]pi[A-Za-z0-9._-]*\\.js")
@@ -2251,24 +2484,6 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
             if (fallbackClientInitialized) runCatching { fallbackOkHttpClient.connectionPool.evictAll() }
         }
 
-        // SỬA LỖI (root cause thật sự: cửa sổ peek quá nhỏ, không phải TLS
-        // fingerprinting): log thực tế cho thấy offset đồng bộ MPEG-TS thật của mọi
-        // segment CDN nonprofit.asia LUÔN LÀ 22610 byte — cố định tuyệt đối bất kể kích
-        // thước file (594KB tới 8.9MB), tức đây là kích thước MỘT LỚP "VỎ BỌC" PNG giả
-        // cố định mà CDN dùng để che giấu segment TS thật, không phải ảnh PNG ngẫu
-        // nhiên hay trang chặn Cloudflare. Cửa sổ peek cũ (6016 byte = 188*32, kích
-        // thước 1 segment TS "sạch" điển hình) quá nhỏ so với 22610 byte của vỏ bọc
-        // này -> luôn tìm KHÔNG THẤY sync-byte ở lần peek đầu, phải trông cậy vào
-        // fallback (tải lại toàn bộ segment lần 2, tốn gấp đôi băng thông mỗi segment)
-        // mới tìm được. Tăng ngưỡng lên 64KB — đủ dư so với 22610 byte đã quan sát, có
-        // biên độ an toàn nếu CDN đổi kích thước vỏ theo thời gian — để lần peek ĐẦU
-        // TIÊN đã xử lý được ngay, không cần phụ thuộc fallback cho trường hợp phổ biến
-        // này nữa (fallback vẫn được GIỮ NGUYÊN làm phương án dự phòng cuối cho các case
-        // hiếm mà vỏ bọc còn dài hơn cả ngưỡng mới).
-        private const val TS_SYNC_PEEK_BYTES = 65536L
-
-        private val PNG_MAGIC = byteArrayOf(0x89.toByte(), 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)
-        private val CLOUDFLARE_BLOCK_MARKERS = listOf("cloudflare", "sorry, you have been blocked", "blocked", "<html")
         private val STREAMING_DNS_HOSTS = listOf(
             "pl.vlogphim.net",
             "abysscdn.com",
@@ -2278,13 +2493,7 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
             "cdn7.nonprofitimgs.asia"
         )
 
-        private fun hasPngMagicBuffer(buf: okio.Buffer): Boolean {
-            if (buf.size < PNG_MAGIC.size.toLong()) return false
-            for (i in PNG_MAGIC.indices) {
-                if (buf[i.toLong()] != PNG_MAGIC[i]) return false
-            }
-            return true
-        }
+        private const val SITE_FALLBACK_COOLDOWN_MS = 300_000L
 
         // HIỆU NĂNG: biên dịch 1 lần duy nhất thay vì mỗi lần gọi load() (tức mỗi lần
         // người dùng mở 1 trang chi tiết phim).
@@ -2444,7 +2653,7 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
         val aired_from: String? = null,
         val genres: List<GenreInfo>? = null,
         val videos: List<VideoItem>? = null,
-        val score: Double? = null,
+        val score: String? = null,
         val characters: List<CharacterInfo>? = null
     )
 
@@ -2454,7 +2663,7 @@ class Anime47Provider : MainAPI(), WatchProgressListener {
 
     data class EpisodeListItem(
         val id: Int? = null,
-        val number: Int? = null,
+        val number: String? = null,
         val title: String? = null
     )
 

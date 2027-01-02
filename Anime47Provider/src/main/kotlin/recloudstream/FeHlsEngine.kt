@@ -126,8 +126,11 @@ internal object FeHlsPure {
         """nonprofit(?:imgs)?\.asia|cdn\d+\.nonprofit""",
         RegexOption.IGNORE_CASE
     )
-    private val BANDWIDTH_REGEX = Regex("""BANDWIDTH=(\d+)""", RegexOption.IGNORE_CASE)
-    private val RESOLUTION_REGEX = Regex("""RESOLUTION=\d+x(\d+)""", RegexOption.IGNORE_CASE)
+    private val BANDWIDTH_REGEX = Regex("""(?<![A-Za-z-])BANDWIDTH=(\d+)""", RegexOption.IGNORE_CASE)
+    private val RESOLUTION_REGEX = Regex("""(?<![A-Za-z-])RESOLUTION=\d+x(\d+)""", RegexOption.IGNORE_CASE)
+    private val RESOLUTION_WH_REGEX = Regex("""(?<![A-Za-z-])RESOLUTION=(\d+)x(\d+)""", RegexOption.IGNORE_CASE)
+    private val NAME_ATTR_REGEX = Regex("""(?<![A-Za-z-])NAME="([^"]+)"""", RegexOption.IGNORE_CASE)
+    private val URL_QUALITY_P_REGEX = Regex("""(?<![0-9])(2160|1440|1080|720|480|360|240|144)p(?![a-z0-9])""", RegexOption.IGNORE_CASE)
     private val URI_ATTR_REGEX = Regex("""URI="([^"]+)"""")
     // Standard 8-byte PNG IEND trailer: 'I','E','N','D' + CRC32 (AE 42 60 82)
     private val PNG_IEND_TRAILER = byteArrayOf(
@@ -273,12 +276,17 @@ internal object FeHlsPure {
      * Scales FE HLS cache, per-segment cache cap, prefetch depth, and thread pools to JVM heap
      * & CPU cores. Paired with [MemoryPressureGuard] for aggressive smoothness + OOM immunity.
      */
-    internal fun computeFeMemoryProfile(heapMb: Long, cpuCores: Int): FeMemoryProfile {
+    internal fun computeFeMemoryProfile(
+        heapMb: Long,
+        cpuCores: Int,
+        totalSystemRamMb: Long = 0L
+    ): FeMemoryProfile {
+        val effectiveHeapMb = HydraxPure.effectiveHeapMbForSystemRam(heapMb, totalSystemRamMb)
         val safeCores = maxOf(1, cpuCores)
         val midThreads = minOf(3, maxOf(2, safeCores / 2))
         val highThreads = minOf(4, maxOf(3, safeCores / 2))
         return when {
-            heapMb <= 192L -> FeMemoryProfile(
+            effectiveHeapMb <= 192L -> FeMemoryProfile(
                 cacheMaxBytes = 14L * 1024 * 1024,
                 maxCacheableSegBytes = 5 * 1024 * 1024,
                 prefetchMin = 1,
@@ -290,7 +298,7 @@ internal object FeHlsPure {
                 okHttpMaxRequests = 16,
                 okHttpMaxRequestsPerHost = 6
             )
-            heapMb <= 288L -> FeMemoryProfile(
+            effectiveHeapMb <= 288L -> FeMemoryProfile(
                 cacheMaxBytes = 24L * 1024 * 1024,
                 maxCacheableSegBytes = 6 * 1024 * 1024,
                 prefetchMin = 2,
@@ -302,7 +310,7 @@ internal object FeHlsPure {
                 okHttpMaxRequests = 24,
                 okHttpMaxRequestsPerHost = 8
             )
-            heapMb <= 512L -> FeMemoryProfile(
+            effectiveHeapMb <= 512L -> FeMemoryProfile(
                 cacheMaxBytes = 36L * 1024 * 1024,
                 maxCacheableSegBytes = 8 * 1024 * 1024,
                 prefetchMin = 2,
@@ -330,6 +338,10 @@ internal object FeHlsPure {
     }
 
     fun isNonprofitCdnUrl(url: String): Boolean = NONPROFIT_CDN_REGEX.containsMatchIn(url)
+
+    /** Returns true if [text] is an HLS playlist (`#EXTM3U`), safely tolerating a leading UTF-8 BOM (`\uFEFF`). */
+    fun isM3u8Playlist(text: String): Boolean =
+        text.trimStart('\uFEFF', ' ', '\t', '\r', '\n').startsWith("#EXTM3U")
 
     fun resolveUrl(baseUrl: String, ref: String): String {
         val trimmed = ref.trim()
@@ -379,6 +391,146 @@ internal object FeHlsPure {
         return segments
     }
 
+    internal data class HlsVariant(
+        val url: String,
+        val bandwidth: Int,
+        val height: Int?,
+        val hasSeparateAudio: Boolean = false
+    )
+
+    internal fun normalizeResolutionHeight(width: Int, height: Int): Int {
+        if (height < 144) return height
+        // Only lift ultrawide/cinema letterboxed heights UP to their standard width tier;
+        // never downgrade taller 4:3 resolutions (e.g. 1440x1080 -> 1080, 960x720 -> 720, 640x480 -> 480).
+        val widthTier = when {
+            width >= 3800 && height >= 1400 -> 2160
+            width >= 2500 && height >= 1000 -> 1440
+            width >= 1900 && height >= 720 -> 1080
+            width >= 1260 && height >= 500 -> 720
+            width >= 800 && height >= 340 -> 480
+            width >= 600 && height >= 240 -> 360
+            else -> height
+        }
+        return maxOf(height, widthTier)
+    }
+
+    private fun inferHeightFromBandwidth(bandwidth: Int): Int? = when {
+        bandwidth >= 2_400_000 -> 1080
+        bandwidth >= 1_100_000 -> 720
+        bandwidth >= 550_000 -> 480
+        bandwidth >= 250_000 -> 360
+        bandwidth > 0 -> 240
+        else -> null
+    }
+
+    /**
+     * Parses an HLS master playlist into rich [HlsVariant] entries for exposing separate FE
+     * quality choices (1080p, 720p, 480p, 360p...) just like HY.
+     * - Detects RFC 8216 external audio groups (`#EXT-X-MEDIA:TYPE=AUDIO,...,URI="..."`) so
+     *   video-only variants are never split apart from separate audio tracks.
+     * - Normalizes cinema aspect ratios (e.g. `1920x800` -> 1080p), falls back to `NAME="..."`,
+     *   URL resolution tokens, or multi-variant bandwidth hints when `RESOLUTION=` is absent.
+     * - Deduplicates by URL and by non-null height (keeping highest bandwidth per resolution),
+     *   ordered highest quality / bandwidth first.
+     */
+    fun parseMasterPlaylistVariantInfos(playlistText: String, baseUrl: String): List<HlsVariant> {
+        val trimmed = playlistText.trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+        if (!trimmed.startsWith("#EXTM3U")) return emptyList()
+        if (!trimmed.contains("#EXT-X-STREAM-INF")) return emptyList()
+
+        // RFC 8216 §4.3.4.1: external audio only exists when EXT-X-MEDIA TYPE=AUDIO specifies a non-blank URI.
+        var hasExternalAudioGroup = false
+        for (rawLine in trimmed.lineSequence()) {
+            val line = rawLine.trim()
+            if (line.startsWith("#EXT-X-MEDIA:") &&
+                line.contains("TYPE=AUDIO", ignoreCase = true) &&
+                URI_ATTR_REGEX.find(line)?.groupValues?.get(1)?.isNotBlank() == true
+            ) {
+                hasExternalAudioGroup = true
+                break
+            }
+        }
+
+        data class RawVariant(val url: String, val bandwidth: Int, val height: Int?, val separateAudio: Boolean)
+        val raw = ArrayList<RawVariant>(6)
+        var pendingInfLine: String? = null
+
+        for (rawLine in trimmed.lineSequence()) {
+            val line = rawLine.trim()
+            if (line.isEmpty()) continue
+            if (line.startsWith("#")) {
+                if (line.startsWith("#EXT-X-STREAM-INF")) {
+                    pendingInfLine = line
+                }
+                continue
+            }
+            val inf = pendingInfLine
+            if (inf != null) {
+                val resolved = resolveUrl(baseUrl, line)
+                if (resolved.isNotEmpty()) {
+                    val bw = BANDWIDTH_REGEX.find(inf)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                    val resMatch = RESOLUTION_WH_REGEX.find(inf)
+                    val explicitHeight = if (resMatch != null) {
+                        val w = resMatch.groupValues[1].toIntOrNull() ?: 0
+                        val h = resMatch.groupValues[2].toIntOrNull() ?: 0
+                        if (h >= 144) normalizeResolutionHeight(w, h) else null
+                    } else {
+                        null
+                    }
+                    val nameHeight = explicitHeight ?: NAME_ATTR_REGEX.find(inf)?.groupValues?.get(1)
+                        ?.let { parseStreamQuality(it) }
+                    val urlHeight = nameHeight ?: URL_QUALITY_P_REGEX.find(resolved)?.groupValues?.get(1)
+                        ?.toIntOrNull()
+                    val separateAudio = hasExternalAudioGroup && inf.contains("AUDIO=\"", ignoreCase = true)
+                    raw.add(RawVariant(resolved, bw, urlHeight, separateAudio))
+                }
+                pendingInfLine = null
+            }
+        }
+        if (raw.isEmpty()) return emptyList()
+
+        // Deduplicate identical URLs (keep highest bandwidth / non-null height).
+        val byUrl = LinkedHashMap<String, RawVariant>(raw.size)
+        for (v in raw) {
+            val prev = byUrl[v.url]
+            if (prev == null || v.bandwidth > prev.bandwidth || (prev.height == null && v.height != null)) {
+                byUrl[v.url] = v
+            }
+        }
+        val uniqueByUrl = byUrl.values.toList()
+        val explicitHeights = uniqueByUrl.mapNotNullTo(HashSet(uniqueByUrl.size)) { it.height }
+
+        val enriched = uniqueByUrl.map { v ->
+            // On multi-variant playlists, infer missing heights from BANDWIDTH without colliding
+            // with any variant that declared an explicit height.
+            val inferred = if (v.height == null && uniqueByUrl.size >= 2) {
+                inferHeightFromBandwidth(v.bandwidth)?.takeIf { it !in explicitHeights }
+            } else {
+                null
+            }
+            HlsVariant(
+                url = v.url,
+                bandwidth = v.bandwidth,
+                height = v.height ?: inferred,
+                hasSeparateAudio = v.separateAudio
+            )
+        }.sortedWith(
+            compareByDescending<HlsVariant> { it.height ?: 0 }
+                .thenByDescending { it.bandwidth }
+        )
+
+        // Deduplicate multiple streams claiming the exact same non-null height (keep highest bandwidth).
+        val seenHeights = HashSet<Int>(enriched.size)
+        val out = ArrayList<HlsVariant>(enriched.size)
+        for (v in enriched) {
+            val h = v.height
+            if (h == null || seenHeights.add(h)) {
+                out.add(v)
+            }
+        }
+        return out
+    }
+
     /**
      * Extracts variant playlist `(bandwidth, resolvedUrl)` entries from an HLS master playlist
      * (`#EXT-X-STREAM-INF`), ordered highest bandwidth first.
@@ -416,8 +568,15 @@ internal object FeHlsPure {
         for (rawLine in playlistText.lineSequence()) {
             val line = rawLine.trim()
             if (!line.startsWith("#EXT-X-STREAM-INF")) continue
-            val h = RESOLUTION_REGEX.find(line)?.groupValues?.get(1)?.toIntOrNull()
-            if (h != null && h >= 144) {
+            val m = RESOLUTION_WH_REGEX.find(line)
+            val h = if (m != null) {
+                val w = m.groupValues[1].toIntOrNull() ?: 0
+                val rawH = m.groupValues[2].toIntOrNull() ?: 0
+                if (rawH >= 144) normalizeResolutionHeight(w, rawH) else null
+            } else {
+                RESOLUTION_REGEX.find(line)?.groupValues?.get(1)?.toIntOrNull()?.takeIf { it >= 144 }
+            }
+            if (h != null) {
                 maxH = if (maxH == null) h else maxOf(maxH, h)
             }
         }
@@ -830,6 +989,7 @@ internal class FeProgressiveSegment private constructor(
             if (failed) return false
             cancelled = false
             isUrgent = true
+            isWarmUpPrefetch = false
             val wasPrefetch = isPrefetch
             isPrefetch = false
             if (wasPrefetch && promotedOnce.compareAndSet(false, true)) {
@@ -1044,8 +1204,8 @@ internal object FeHlsEngine {
     private const val TAG = "FeHlsEngine"
     private const val VOD_PLAYLIST_TTL_MS = 240_000L
     private const val LIVE_PLAYLIST_TTL_MS = 30_000L
-    private const val MAX_PLAYLIST_CACHE = 16
-    private const val MAX_PLAYLIST_INDEX = 8
+    private const val MAX_PLAYLIST_CACHE = 24
+    private const val MAX_PLAYLIST_INDEX = 32
     private const val MAX_PLAYLIST_BYTES = 512 * 1024
     private const val TS_PACKET_SIZE = 188
     private const val TS_SYNC_PEEK_BYTES = 65536L
@@ -1069,7 +1229,8 @@ internal object FeHlsEngine {
 
     private val profile: FeHlsPure.FeMemoryProfile = FeHlsPure.computeFeMemoryProfile(
         heapMb = Runtime.getRuntime().maxMemory() / (1024L * 1024L),
-        cpuCores = Runtime.getRuntime().availableProcessors()
+        cpuCores = Runtime.getRuntime().availableProcessors(),
+        totalSystemRamMb = MemoryPressureGuard.totalSystemRamMb()
     )
 
     @Volatile private var httpClientInitialized = false
@@ -1136,11 +1297,18 @@ internal object FeHlsEngine {
     private val segmentCache = FePooledSliceLruCache(effectiveCacheBytes)
     private val inflight = ConcurrentHashMap<String, FeProgressiveSegment>()
 
-    // Short-TTL playlist cache + API-21-safe single-flight deduplication so ExoPlayer joins
-    // any background warm-up fetch instead of issuing duplicate .m3u8 HTTP requests.
-    private data class CachedPlaylist(val atMs: Long, val text: String, val contentType: String?)
+    // Short-TTL playlist cache + API-21-safe single-flight deduplication so ExoPlayer and
+    // loadSingleStream join any background warm-up fetch instead of issuing duplicate .m3u8 requests.
+    internal data class CachedPlaylist(
+        val atMs: Long,
+        val text: String,
+        val contentType: String?,
+        val finalUrl: String,
+        val mergedCookies: String? = null
+    )
     private class InflightPlaylist(
         val latch: CountDownLatch = CountDownLatch(1),
+        val warmSegments: AtomicBoolean = AtomicBoolean(false),
         @Volatile var result: CachedPlaylist? = null
     )
     private val playlistCache = object : LinkedHashMap<String, CachedPlaylist>(16, 0.75f, true) {
@@ -1154,7 +1322,8 @@ internal object FeHlsEngine {
         val key: String,
         val segments: List<String>,
         val urlToIndex: HashMap<String, Int>,
-        val headers: Map<String, String>
+        val headers: Map<String, String>,
+        val height: Int? = null
     )
     private val playlistIndices = object : LinkedHashMap<String, PlaylistIndex>(8, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, PlaylistIndex>?): Boolean =
@@ -1165,6 +1334,7 @@ internal object FeHlsEngine {
     @Volatile private var hasActiveState: Boolean = false
     @Volatile private var activePlaylistKey: String? = null
     @Volatile private var activeSegIndex: Int = -1
+    @Volatile private var lastActiveVariantHeight: Int? = null
     private val taskSeq = AtomicLong(0L)
 
     private class PrioritizedTask(
@@ -1250,6 +1420,7 @@ internal object FeHlsEngine {
         synchronized(playlistIndices) { playlistIndices.clear() }
         activePlaylistKey = null
         activeSegIndex = -1
+        lastActiveVariantHeight = null
     }
 
     private fun cancelAllPrefetches() {
@@ -1264,10 +1435,16 @@ internal object FeHlsEngine {
 
     // ===================== Playlist Cache & Pre-Warm =====================
 
-    fun cachePlaylist(url: String, text: String, contentType: String?) {
+    fun cachePlaylist(
+        url: String,
+        text: String,
+        contentType: String?,
+        finalUrl: String = url,
+        mergedCookies: String? = null
+    ) {
         if (text.length > MAX_PLAYLIST_BYTES) return
         synchronized(playlistCache) {
-            playlistCache[url] = CachedPlaylist(System.currentTimeMillis(), text, contentType)
+            playlistCache[url] = CachedPlaylist(System.currentTimeMillis(), text, contentType, finalUrl, mergedCookies)
         }
     }
 
@@ -1289,6 +1466,54 @@ internal object FeHlsEngine {
     /** Returns fresh cached `.m3u8` text in 0ms (or `null` on miss/expiry), e.g. for quality badge resolution. */
     fun getCachedPlaylistText(url: String): String? = getFreshCachedPlaylist(url)?.text
 
+    /** Returns fresh cached playlist entry (including redirect-resolved [CachedPlaylist.finalUrl]) in 0ms. */
+    fun getCachedPlaylistEntry(url: String): CachedPlaylist? = getFreshCachedPlaylist(url)
+
+    /**
+     * Synchronously resolves an FE `.m3u8` playlist via RAM cache -> single-flight inflight join ->
+     * warm HTTP/2 pool fetch. Used by `loadSingleStream` on warm host cookies to split FE master
+     * playlists into separate quality links with minimal RTT and zero duplicate fetches.
+     */
+    fun fetchPlaylistSync(
+        playlistUrl: String,
+        playlistHeaders: Map<String, String>,
+        joinTimeoutMs: Long = 5_000L
+    ): CachedPlaylist? {
+        getFreshCachedPlaylist(playlistUrl)?.let { return it }
+        val existing = playlistInflight[playlistUrl]
+        if (existing != null) {
+            try {
+                existing.latch.await(joinTimeoutMs, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return null
+            }
+            return existing.result ?: getFreshCachedPlaylist(playlistUrl)
+        }
+
+        val holder = InflightPlaylist()
+        val prev = playlistInflight.putIfAbsent(playlistUrl, holder)
+        if (prev != null) {
+            try {
+                prev.latch.await(joinTimeoutMs, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return null
+            }
+            return prev.result ?: getFreshCachedPlaylist(playlistUrl)
+        }
+        return try {
+            val fetched = fetchPlaylistSingleFlightBody(playlistUrl, HashMap(playlistHeaders))
+            if (fetched != null) {
+                holder.result = fetched.entry
+            }
+            fetched?.entry
+        } finally {
+            holder.latch.countDown()
+            playlistInflight.remove(playlistUrl, holder)
+        }
+    }
+
     fun getCachedPlaylistResponse(request: Request): Response? {
         if (!request.method.equals("GET", ignoreCase = true)) return null
         val url = request.url.toString()
@@ -1308,6 +1533,37 @@ internal object FeHlsEngine {
             }
         }
         val resolved = entry ?: return null
+        // ExoPlayer is actively loading this FE playlist right now: mark FE active so immediate
+        // seg0 warm-up is never suppressed by stale HY activity from <25s ago, and guarantee the
+        // playlist stays indexed (plus seg0 warmed when previously skipped behind HY startup).
+        lastActiveAtMs = now
+        if (resolved.text.contains("#EXTINF")) {
+            val idxKey = resolved.finalUrl.ifBlank { url }
+            val existingIdx = synchronized(playlistIndices) { playlistIndices[idxKey] }
+            val reqHeaders = extractCleanedCdnHeaders(request)
+            if (existingIdx == null) {
+                registerMediaPlaylist(idxKey, resolved.text, reqHeaders, warmFirstSegment = true)
+            } else {
+                val seg0Url = existingIdx.segments.firstOrNull()
+                if (seg0Url != null && FeHlsPure.isNonprofitCdnUrl(seg0Url) &&
+                    MemoryPressureGuard.currentLevel() != MemoryPressureGuard.PressureLevel.CRITICAL
+                ) {
+                    val seg0Key = segCacheKey(existingIdx.key, seg0Url)
+                    if (!segmentCache.contains(seg0Key) && !inflight.containsKey(seg0Key)) {
+                        startSegmentDownloadIfAbsent(
+                            playlistKey = existingIdx.key,
+                            segUrl = seg0Url,
+                            segIndex = 0,
+                            cacheKey = seg0Key,
+                            headers = reqHeaders.ifEmpty { existingIdx.headers },
+                            priority = 12,
+                            isPrefetch = true,
+                            isWarmUpPrefetch = true
+                        )
+                    }
+                }
+            }
+        }
         val mediaType = resolved.contentType?.toMediaTypeOrNull() ?: MEDIA_TYPE_M3U8
         val bytes = resolved.text.toByteArray(Charsets.UTF_8)
         feLogD(TAG) { "playlistCache HIT (${bytes.size}B) url=$url" }
@@ -1341,15 +1597,23 @@ internal object FeHlsEngine {
                     playlistText = cached.text,
                     playlistHeaders = playlistHeaders,
                     warmSegments = true,
-                    finalUrl = playlistUrl
+                    finalUrl = cached.finalUrl
                 )
             }
             return
         }
-        if (playlistInflight.containsKey(playlistUrl)) return
+        val existingInflight = playlistInflight[playlistUrl]
+        if (existingInflight != null) {
+            if (warmSegments) existingInflight.warmSegments.set(true)
+            return
+        }
 
-        val holder = InflightPlaylist()
-        if (playlistInflight.putIfAbsent(playlistUrl, holder) != null) return
+        val holder = InflightPlaylist(warmSegments = AtomicBoolean(warmSegments))
+        val prev = playlistInflight.putIfAbsent(playlistUrl, holder)
+        if (prev != null) {
+            if (warmSegments) prev.warmSegments.set(true)
+            return
+        }
         val headersSnapshot = HashMap(playlistHeaders)
         try {
             playlistExecutor.execute {
@@ -1363,7 +1627,7 @@ internal object FeHlsEngine {
                             playlistUrl = playlistUrl,
                             playlistText = fetched.entry.text,
                             playlistHeaders = fetched.headers,
-                            warmSegments = warmSegments,
+                            warmSegments = holder.warmSegments.get(),
                             finalUrl = fetched.finalUrl
                         )
                     }
@@ -1390,8 +1654,17 @@ internal object FeHlsEngine {
     ): FetchedPlaylist? {
         return runCatching {
             val reqBuilder = Request.Builder().url(url)
+            val isVlogphim = url.contains("vlogphim.net", ignoreCase = true)
             playlistHeaders.forEach { (k, v) ->
-                if (!k.equals("authority", ignoreCase = true)) {
+                if (!k.equals("authority", ignoreCase = true) &&
+                    !k.equals("Host", ignoreCase = true) &&
+                    !k.equals("Range", ignoreCase = true) &&
+                    !k.equals("Accept-Encoding", ignoreCase = true) &&
+                    !k.equals("If-None-Match", ignoreCase = true) &&
+                    !k.equals("If-Modified-Since", ignoreCase = true) &&
+                    !k.equals("If-Range", ignoreCase = true) &&
+                    (isVlogphim || !k.equals("Origin", ignoreCase = true))
+                ) {
                     reqBuilder.header(k, v)
                 }
             }
@@ -1401,8 +1674,11 @@ internal object FeHlsEngine {
                 val declared = resp.body.contentLength()
                 if (declared > MAX_PLAYLIST_BYTES) return@use null
                 val setCookies = FeHlsPure.collectRedirectSetCookies(resp)
-                val rawBodyText = resp.body.string()
-                if (rawBodyText.length <= MAX_PLAYLIST_BYTES && rawBodyText.trimStart().startsWith("#EXTM3U")) {
+                // Strictly bound streamed bytes even when Transfer-Encoding: chunked (declared == -1L).
+                val src = resp.body.source()
+                if (src.request(MAX_PLAYLIST_BYTES.toLong() + 1L)) return@use null
+                val rawBodyText = src.readUtf8()
+                if (rawBodyText.length <= MAX_PLAYLIST_BYTES && FeHlsPure.isM3u8Playlist(rawBodyText)) {
                     val finalUrl = resp.request.url.toString()
                     // If HTTP redirect changed the directory, rewrite relative URIs to absolute so
                     // serving cached 200 for the original URL resolves every child URI accurately.
@@ -1411,17 +1687,23 @@ internal object FeHlsEngine {
                     } else {
                         rawBodyText
                     }
-                    val entry = CachedPlaylist(System.currentTimeMillis(), normalizedText, ct)
-                    cachePlaylist(url, normalizedText, ct)
-                    if (finalUrl != url) {
-                        cachePlaylist(finalUrl, normalizedText, ct)
+                    val mergedCookies = if (setCookies.isNotEmpty()) {
+                        val existingCookie = playlistHeaders.entries
+                            .firstOrNull { it.key.equals("Cookie", ignoreCase = true) }?.value
+                        FeHlsPure.mergeCookieHeader(existingCookie, setCookies).takeIf { it.isNotEmpty() }
+                    } else {
+                        null
                     }
-                    val effectiveHeaders = if (setCookies.isNotEmpty()) {
+                    val entry = CachedPlaylist(System.currentTimeMillis(), normalizedText, ct, finalUrl, mergedCookies)
+                    cachePlaylist(url, normalizedText, ct, finalUrl, mergedCookies)
+                    if (finalUrl != url) {
+                        cachePlaylist(finalUrl, normalizedText, ct, finalUrl, mergedCookies)
+                    }
+                    val effectiveHeaders = if (mergedCookies != null) {
                         HashMap(playlistHeaders).apply {
                             val existingKey = keys.firstOrNull { it.equals("Cookie", ignoreCase = true) }
-                            val prev = existingKey?.let { remove(it) }
-                            val merged = FeHlsPure.mergeCookieHeader(prev, setCookies)
-                            if (merged.isNotEmpty()) this["Cookie"] = merged
+                            if (existingKey != null) remove(existingKey)
+                            this["Cookie"] = mergedCookies
                         }
                     } else {
                         playlistHeaders
@@ -1461,7 +1743,8 @@ internal object FeHlsEngine {
         playlistUrl: String,
         playlistText: String,
         requestHeaders: Map<String, String>,
-        warmFirstSegment: Boolean = true
+        warmFirstSegment: Boolean = true,
+        variantHeight: Int? = null
     ): Int {
         val segments = FeHlsPure.parseMediaPlaylistSegments(playlistText, playlistUrl)
         if (segments.isEmpty()) return 0
@@ -1471,7 +1754,7 @@ internal object FeHlsEngine {
         for (i in segments.indices) {
             urlToIdx[segments[i]] = i
         }
-        val index = PlaylistIndex(playlistUrl, segments, urlToIdx, cdnHeaders)
+        val index = PlaylistIndex(playlistUrl, segments, urlToIdx, cdnHeaders, variantHeight)
         synchronized(playlistIndices) {
             playlistIndices[playlistUrl] = index
         }
@@ -1522,7 +1805,8 @@ internal object FeHlsEngine {
         playlistText: String,
         playlistHeaders: Map<String, String>,
         warmSegments: Boolean = true,
-        finalUrl: String = playlistUrl
+        finalUrl: String = playlistUrl,
+        fromPlayerRequest: Boolean = false
     ) {
         val headersSnapshot = HashMap(playlistHeaders)
         val effectiveBase = finalUrl.ifBlank { playlistUrl }
@@ -1531,15 +1815,51 @@ internal object FeHlsEngine {
         } else {
             playlistText
         }
-        cachePlaylist(playlistUrl, normalizedText, "application/vnd.apple.mpegurl")
+        val now = System.currentTimeMillis()
+        val headerCookie = playlistHeaders.entries
+            .firstOrNull { it.key.equals("Cookie", ignoreCase = true) }?.value
+            ?.takeIf { it.isNotBlank() }
+
+        // Preserve existing fresh CachedPlaylist's atMs (never artificially extend signed-URL TTL)
+        // and mergedCookies (never wipe cookies captured by fetchPlaylistSingleFlightBody).
+        fun ensurePlaylistCached(keyUrl: String) {
+            if (normalizedText.length > MAX_PLAYLIST_BYTES) return
+            synchronized(playlistCache) {
+                val existing = playlistCache[keyUrl]
+                val isFresh = existing != null && (now - existing.atMs) < playlistTtlFor(existing.text)
+                if (isFresh && existing.text == normalizedText) {
+                    val preservedCookies = existing.mergedCookies ?: headerCookie
+                    if (preservedCookies != existing.mergedCookies || existing.finalUrl != effectiveBase) {
+                        playlistCache[keyUrl] = existing.copy(
+                            finalUrl = effectiveBase,
+                            mergedCookies = preservedCookies
+                        )
+                    }
+                } else {
+                    playlistCache[keyUrl] = CachedPlaylist(
+                        atMs = now,
+                        text = normalizedText,
+                        contentType = existing?.contentType ?: "application/vnd.apple.mpegurl",
+                        finalUrl = effectiveBase,
+                        mergedCookies = headerCookie ?: existing?.mergedCookies
+                    )
+                }
+            }
+        }
+        ensurePlaylistCached(playlistUrl)
         if (effectiveBase != playlistUrl) {
-            cachePlaylist(effectiveBase, normalizedText, "application/vnd.apple.mpegurl")
+            ensurePlaylistCached(effectiveBase)
         }
 
         // Cross-engine politeness: if HY is actively streaming, still warm tiny .m3u8 + DNS
         // but skip downloading multi-MB .ts segments so HY keeps 100% Wi-Fi bandwidth & RAM.
-        val now = System.currentTimeMillis()
-        val hyDominant = HydraxInterceptor.isActivelyStreaming(now) &&
+        // Exception: when called directly from ExoPlayer's active FE request (fromPlayerRequest=true),
+        // mark FE active immediately so switching HY -> FE warms seg0 with zero 25s lockout.
+        if (fromPlayerRequest) {
+            lastActiveAtMs = now
+        }
+        val hyDominant = !fromPlayerRequest &&
+            HydraxInterceptor.isActivelyStreaming(now) &&
             HydraxInterceptor.lastActiveAtMs > lastActiveAtMs
         val effectiveWarmSegs = warmSegments && !hyDominant
 
@@ -1548,21 +1868,32 @@ internal object FeHlsEngine {
         )
         if (directSegments > 0) return
 
-        val variants = FeHlsPure.parseMasterPlaylistVariants(normalizedText, effectiveBase)
+        val variants = FeHlsPure.parseMasterPlaylistVariantInfos(normalizedText, effectiveBase)
         if (variants.isEmpty()) return
-        variants.take(4).forEachIndexed { idx, (_, variantUrl) ->
-            val isPrimaryVariant = (idx == 0)
+        val preferredHeight = if (isActivelyStreaming(now)) lastActiveVariantHeight else null
+        val warmTargetIdx = preferredHeight?.let { h ->
+            variants.indexOfFirst { it.height == h }.takeIf { it >= 0 }
+        } ?: 0
+        variants.take(6).forEachIndexed { idx, variant ->
+            val variantUrl = variant.url
+            val isPrimaryVariant = (idx == warmTargetIdx)
+            val wantWarm = effectiveWarmSegs && isPrimaryVariant
             // Skip duplicate HTTP fetch if variant media playlist is already fresh in RAM cache.
             val cachedVariant = getFreshCachedPlaylist(variantUrl, now)
             if (cachedVariant != null) {
                 registerMediaPlaylist(
-                    variantUrl, cachedVariant.text, headersSnapshot,
-                    warmFirstSegment = effectiveWarmSegs && isPrimaryVariant
+                    cachedVariant.finalUrl, cachedVariant.text, headersSnapshot,
+                    warmFirstSegment = wantWarm,
+                    variantHeight = variant.height
                 )
                 return@forEachIndexed
             }
-            val holder = InflightPlaylist()
-            if (playlistInflight.putIfAbsent(variantUrl, holder) != null) return@forEachIndexed
+            val holder = InflightPlaylist(warmSegments = AtomicBoolean(wantWarm))
+            val prevInflight = playlistInflight.putIfAbsent(variantUrl, holder)
+            if (prevInflight != null) {
+                if (wantWarm) prevInflight.warmSegments.set(true)
+                return@forEachIndexed
+            }
             try {
                 playlistExecutor.execute {
                     try {
@@ -1572,7 +1903,8 @@ internal object FeHlsEngine {
                             holder.latch.countDown()
                             registerMediaPlaylist(
                                 fetched.finalUrl, fetched.entry.text, fetched.headers,
-                                warmFirstSegment = effectiveWarmSegs && isPrimaryVariant
+                                warmFirstSegment = holder.warmSegments.get(),
+                                variantHeight = variant.height
                             )
                         }
                     } finally {
@@ -1617,15 +1949,20 @@ internal object FeHlsEngine {
         var isSequentialStep = false
 
         if (playlist != null && segIndex >= 0) {
+            if (playlist.height != null) {
+                lastActiveVariantHeight = playlist.height
+            }
             val prevPlaylist = activePlaylistKey
             val prevIdx = activeSegIndex
             activePlaylistKey = playlistKey
             activeSegIndex = segIndex
             isSequentialStep = (prevPlaylist == playlistKey && prevIdx >= 0 && (segIndex == prevIdx || segIndex == prevIdx + 1))
-            if (prevPlaylist != null && (prevPlaylist != playlistKey || segIndex != prevIdx)) {
-                if (prevPlaylist != playlistKey || kotlin.math.abs(segIndex - prevIdx) > 1) {
+            if ((prevPlaylist == null && segIndex > 1) ||
+                (prevPlaylist != null && (prevPlaylist != playlistKey || segIndex != prevIdx))
+            ) {
+                if (prevPlaylist == null || prevPlaylist != playlistKey || kotlin.math.abs(segIndex - prevIdx) > 1) {
                     cancelStaleDownloads(playlistKey, segIndex, ahead)
-                    if (prevPlaylist != playlistKey) {
+                    if (prevPlaylist != null && prevPlaylist != playlistKey) {
                         segmentCache.evictNotMatchingPrefix("$playlistKey|")
                     }
                 } else {
@@ -1821,9 +2158,13 @@ internal object FeHlsEngine {
         val activePlaylist = synchronized(playlistIndices) { playlistIndices[newPlaylistKey] }
         val prefix = "$newPlaylistKey|"
         for ((k, seg) in inflight) {
-            // Never cancel a segment actively being read by ExoPlayer or an intentional next-ep warm-up.
-            if (seg.activeReaderCount > 0 || seg.isWarmUpPrefetch) continue
-            val isStale = if (!k.startsWith(prefix) || activePlaylist == null) {
+            // Never cancel a segment actively being read by ExoPlayer.
+            // Protect cross-episode next-ep warm-ups (!samePlaylist), but DO cancel stale
+            // same-playlist seg0/seg1 warm-ups when the user resumes mid-episode or seeks away!
+            if (seg.activeReaderCount > 0) continue
+            val samePlaylist = k.startsWith(prefix)
+            if (!samePlaylist && seg.isWarmUpPrefetch) continue
+            val isStale = if (!samePlaylist || activePlaylist == null) {
                 true
             } else {
                 val url = k.substring(prefix.length)
@@ -1840,7 +2181,8 @@ internal object FeHlsEngine {
     private fun cancelBehindPlayback(playlist: PlaylistIndex, newIdx: Int) {
         val prefix = "${playlist.key}|"
         for ((k, seg) in inflight) {
-            if (seg.activeReaderCount > 0 || seg.isWarmUpPrefetch || !k.startsWith(prefix)) continue
+            // Same-playlist warm-up segments MUST be cancellable once playback moves past them.
+            if (seg.activeReaderCount > 0 || !k.startsWith(prefix)) continue
             val url = k.substring(prefix.length)
             val segIdx = playlist.urlToIndex[url] ?: continue
             if (segIdx < newIdx) {
@@ -2092,7 +2434,16 @@ internal object FeHlsEngine {
         target: FeProgressiveSegment
     ) {
         val isAbandoned: () -> Boolean = {
-            target.activeReaderCount <= 0 && !target.isWarmUpPrefetch && isStalePrefetch(playlistKey, segIndex)
+            if (target.activeReaderCount > 0) {
+                false
+            } else {
+                val curPlaylist = activePlaylistKey
+                if (target.isWarmUpPrefetch && curPlaylist != null && curPlaylist != playlistKey) {
+                    false // Protect next-episode warm-up while current episode plays.
+                } else {
+                    isStalePrefetch(playlistKey, segIndex)
+                }
+            }
         }
         val cdnHost = extractHostFast(segUrl).orEmpty()
         var startAttempt = 0
@@ -2124,7 +2475,7 @@ internal object FeHlsEngine {
         for (attempt in startAttempt until maxAttempts) {
             val staleNow = target.isFailed ||
                 (target.cancelled && target.activeReaderCount <= 0) ||
-                (!target.isWarmUpPrefetch && target.activeReaderCount <= 0 && isStalePrefetch(playlistKey, segIndex))
+                isAbandoned()
             if (staleNow) {
                 target.markFailed()
                 return
@@ -2220,6 +2571,11 @@ internal object FeHlsEngine {
             }
 
             when (outcome) {
+                FeOutcome.OK -> {
+                    // markComplete() returned false only because target was concurrently failed/cancelled; exit cleanly.
+                    target.markFailed()
+                    return
+                }
                 FeOutcome.PASS_THROUGH -> {
                     target.markPassThrough()
                     return
@@ -2229,6 +2585,7 @@ internal object FeHlsEngine {
                     return
                 }
                 else -> {
+                    if (target.isFailed) return
                     if (attempt < maxAttempts - 1) {
                         FeStreamHealth.transientRetries.incrementAndGet()
                         try {
@@ -2266,7 +2623,16 @@ internal object FeHlsEngine {
         val cdnHost = extractHostFast(segUrl).orEmpty()
         val hedgeDelayMs = if (cdnHost.isNotEmpty()) cdnHostHealth.computeHedgeDelayMs(cdnHost) else 1_600L
         val isAbandoned: () -> Boolean = {
-            target.activeReaderCount <= 0 && !target.isWarmUpPrefetch && isStalePrefetch(playlistKey, segIndex)
+            if (target.activeReaderCount > 0) {
+                false
+            } else {
+                val curPlaylist = activePlaylistKey
+                if (target.isWarmUpPrefetch && curPlaylist != null && curPlaylist != playlistKey) {
+                    false
+                } else {
+                    isStalePrefetch(playlistKey, segIndex)
+                }
+            }
         }
 
         val future = runCatching {
@@ -2439,6 +2805,7 @@ internal object FeHlsEngine {
         }
 
         return when (pOutcome) {
+            FeOutcome.OK -> FeHedgeResult.ABORTED // markComplete() returned false only due to concurrent cancel/fail
             FeOutcome.PASS_THROUGH -> FeHedgeResult.PASS_THROUGH
             FeOutcome.ABORTED_STALE -> FeHedgeResult.ABORTED
             else -> FeHedgeResult.RETRYABLE
@@ -2564,8 +2931,10 @@ internal object FeHlsEngine {
                         source.skip(offset.toLong())
                         val verifyByte: Byte? = if (source.buffer.size >= 1L) {
                             source.buffer[0L]
+                        } else if (source.request(1L)) {
+                            source.buffer[0L]
                         } else {
-                            runCatching { if (source.request(1L)) source.buffer[0L] else null }.getOrNull()
+                            null
                         }
                         if (verifyByte != 0x47.toByte()) {
                             FeStreamHealth.offsetVerifyFailed.incrementAndGet()
@@ -2706,7 +3075,11 @@ internal object FeHlsEngine {
             if (claimLock != null && !wonClaim && claimLock.get()) {
                 return FeOutcome.LOST_HEDGE
             }
-            if (target.isFailed || (target.activeReaderCount <= 0 && (target.cancelled || target.isPrefetch) && e is IOException)) {
+            // Only treat IOException on a 0-reader prefetch as ABORTED_STALE when it was actually
+            // cancelled or became stale — transient CDN timeouts/resets MUST retry on fresh socket!
+            if (target.isFailed || (target.activeReaderCount <= 0 &&
+                (target.cancelled || isAbandoned?.invoke() == true) && e is IOException)
+            ) {
                 return FeOutcome.ABORTED_STALE
             }
             feLogW(TAG) { "downloadOnce: error url=$segUrl -> ${e.message}" }
@@ -2719,7 +3092,10 @@ internal object FeHlsEngine {
         for ((k, v) in raw) {
             if (k.equals("authority", ignoreCase = true) ||
                 k.equals("Origin", ignoreCase = true) ||
-                k.equals("Host", ignoreCase = true)
+                k.equals("Host", ignoreCase = true) ||
+                k.equals("If-None-Match", ignoreCase = true) ||
+                k.equals("If-Modified-Since", ignoreCase = true) ||
+                k.equals("If-Range", ignoreCase = true)
             ) {
                 continue
             }
@@ -2736,7 +3112,10 @@ internal object FeHlsEngine {
                 name.equals("Origin", ignoreCase = true) ||
                 name.equals("Host", ignoreCase = true) ||
                 name.equals("Range", ignoreCase = true) ||
-                name.equals("Accept-Encoding", ignoreCase = true)
+                name.equals("Accept-Encoding", ignoreCase = true) ||
+                name.equals("If-None-Match", ignoreCase = true) ||
+                name.equals("If-Modified-Since", ignoreCase = true) ||
+                name.equals("If-Range", ignoreCase = true)
             ) {
                 continue
             }
@@ -2755,12 +3134,12 @@ internal object FeHlsEngine {
         private val onDetachUnused: (() -> Unit)? = null
     ) : Source {
         private var pos = startPos
-        @Volatile private var closed = false
+        private val closed = AtomicBoolean(false)
         private var midpointFired = false
         private var boundaryFired = false
 
         override fun read(sink: Buffer, byteCount: Long): Long {
-            if (closed || byteCount <= 0L) return -1L
+            if (closed.get() || byteCount <= 0L) return -1L
             val total = seg.expectedLen
             val limitExclusive = minOf(endInclusive + 1, total)
             if (total <= 0 || pos >= limitExclusive) return -1L
@@ -2776,14 +3155,17 @@ internal object FeHlsEngine {
 
             val toWrite = minOf(byteCount, (readableEnd - pos).toLong()).toInt()
             if (toWrite <= 0) return -1L
-            if (!seg.copyToSink(pos, toWrite, sink)) return -1L
+            if (!seg.copyToSink(pos, toWrite, sink)) {
+                if (closed.get()) return -1L
+                throw IOException("FE HLS segment buffer unavailable at $pos/$total")
+            }
             pos += toWrite
 
-            if (!midpointFired && onMidpoint != null && pos >= (total * 55) / 100) {
+            if (!midpointFired && onMidpoint != null && pos.toLong() >= (total.toLong() * 55L) / 100L) {
                 midpointFired = true
                 onMidpoint.invoke()
             }
-            if (!boundaryFired && onNearBoundary != null && pos >= (total * 3) / 4) {
+            if (!boundaryFired && onNearBoundary != null && pos.toLong() >= (total.toLong() * 3L) / 4L) {
                 boundaryFired = true
                 onNearBoundary.invoke()
             }
@@ -2793,8 +3175,7 @@ internal object FeHlsEngine {
         override fun timeout(): Timeout = Timeout.NONE
 
         override fun close() {
-            if (!closed) {
-                closed = true
+            if (closed.compareAndSet(false, true)) {
                 seg.detachReader()
                 onDetachUnused?.invoke()
             }

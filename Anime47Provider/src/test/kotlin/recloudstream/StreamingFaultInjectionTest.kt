@@ -3,18 +3,28 @@ package recloudstream
 import okhttp3.Call
 import okhttp3.Connection
 import okhttp3.Interceptor
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
+import okhttp3.ResponseBody
 import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
+import okio.Source
+import okio.Timeout
+import okio.buffer
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import java.io.BufferedReader
+import java.io.IOException
 import java.io.InputStreamReader
 import java.io.OutputStream
 import java.net.InetAddress
@@ -1219,5 +1229,771 @@ class StreamingFaultInjectionTest {
         HydraxInterceptor.warmUp(srv.baseUrl, md5Id, resId, totalSize, cancelActiveEpisode = false)
         assertTrue("Second warmUp must re-fetch evicted seg0 for 0ms next-ep start", secondWarmDone.await(3, TimeUnit.SECONDS))
         assertEquals(2, seg0Hits.get())
+    }
+
+    // ===================== Deep-audit fixes: feVideoInterceptor mid-skip IOException cleanup =====================
+
+    @Test
+    fun `executeFeVideoInterceptor closes response body and rethrows IOException on mid-skip failure instead of returning corrupted 200`() {
+        val (wrapped, _) = makePngWrappedTs(tsPacketCount = 10, seed = 3)
+        val bodyClosed = AtomicBoolean(false)
+        val readCount = AtomicInteger(0)
+
+        // Custom Okio Source that delivers PNG magic bytes then throws IOException mid-peek/skip
+        // (simulating mid-skip TCP reset).
+        val failingSource = object : Source {
+            private var pos = 0
+            override fun read(sink: Buffer, byteCount: Long): Long {
+                val nCall = readCount.incrementAndGet()
+                if (nCall == 1) {
+                    val chunk = minOf(16, wrapped.size - pos)
+                    sink.write(wrapped, pos, chunk)
+                    pos += chunk
+                    return chunk.toLong()
+                }
+                throw IOException("Simulated mid-peek TCP RST")
+            }
+            override fun timeout(): Timeout = Timeout.NONE
+            override fun close() {
+                bodyClosed.set(true)
+            }
+        }
+
+        // URL uses chunked/unknown length (contentLength = -1) so FeHlsEngine.serveSegmentOrNull falls through
+        // cleanly to executeFeVideoInterceptor's pass-through stripping path.
+        val req = Request.Builder()
+            .url("http://127.0.0.1:9/cdn2.nonprofitimgs.asia/mid_skip_fail.png")
+            .build()
+        val failingChain = object : Interceptor.Chain {
+            override fun request(): Request = req
+            override fun proceed(request: Request): Response {
+                val body = object : ResponseBody() {
+                    override fun contentType() = "image/png".toMediaTypeOrNull()
+                    override fun contentLength() = wrapped.size.toLong()
+                    override fun source() = failingSource.buffer()
+                    override fun close() {
+                        bodyClosed.set(true)
+                        super.close()
+                    }
+                }
+                return Response.Builder()
+                    .request(request)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .header("Content-Length", wrapped.size.toString())
+                    .body(body)
+                    .build()
+            }
+            override fun connection(): Connection? = null
+            override fun call(): Call = throw UnsupportedOperationException()
+            override fun connectTimeoutMillis(): Int = 5000
+            override fun withConnectTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain = this
+            override fun readTimeoutMillis(): Int = 5000
+            override fun withReadTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain = this
+            override fun writeTimeoutMillis(): Int = 5000
+            override fun withWriteTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain = this
+        }
+
+        // Pre-seed FeHlsEngine with no matching server so serveSegmentOrNull fails & passes through to chain.proceed!
+        var thrown: IOException? = null
+        try {
+            executeFeVideoInterceptor(failingChain, "FeTest") { OkHttpClient() }
+        } catch (e: IOException) {
+            thrown = e
+        }
+        assertNotNull("Mid-peek/skip IOException MUST propagate instead of returning half-consumed HTTP 200", thrown)
+        assertTrue("Original response body MUST be closed on IOException cleanup", bodyClosed.get())
+    }
+
+    // ===================== Deep-audit fixes: FE fetchPlaylistSync single-flight + redirect finalUrl + quality split =====================
+
+    @Test
+    fun `FeHlsEngine fetchPlaylistSync deduplicates concurrent callers, preserves redirect finalUrl, and splits FE qualities`() {
+        val masterHits = AtomicInteger(0)
+        val masterBody = """
+            #EXTM3U
+            #EXT-X-VERSION:3
+            #EXT-X-STREAM-INF:BANDWIDTH=3200000,RESOLUTION=1920x1080
+            1080p.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=1600000,RESOLUTION=1280x720
+            720p.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=854x480
+            480p.m3u8
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+
+        val srv = startServer { ex ->
+            when (ex.path) {
+                "/file/hash99" -> {
+                    masterHits.incrementAndGet()
+                    Thread.sleep(120)
+                    ex.sendHeaders(302, 0, mapOf("Location" to "/hls/ep99/master.m3u8"))
+                }
+                "/hls/ep99/master.m3u8" -> {
+                    ex.sendHeaders(200, masterBody.size.toLong(), mapOf("Content-Type" to "application/vnd.apple.mpegurl"))
+                    ex.body.write(masterBody)
+                    ex.body.flush()
+                }
+                else -> ex.sendHeaders(404, 0)
+            }
+        }
+
+        val masterUrl = "${srv.baseUrl}/file/hash99"
+        val results = arrayOfNulls<FeHlsEngine.CachedPlaylist>(4)
+        val start = CountDownLatch(1)
+        val done = CountDownLatch(4)
+        for (i in 0 until 4) {
+            Thread {
+                start.await(2, TimeUnit.SECONDS)
+                results[i] = FeHlsEngine.fetchPlaylistSync(masterUrl, emptyMap())
+                done.countDown()
+            }.start()
+        }
+        start.countDown()
+        assertTrue(done.await(4, TimeUnit.SECONDS))
+        assertEquals("Single-flight fetchPlaylistSync must issue strictly 1 HTTP request", 1, masterHits.get())
+
+        val entry = results[0]!!
+        assertEquals("${srv.baseUrl}/hls/ep99/master.m3u8", entry.finalUrl)
+        val variants = FeHlsPure.parseMasterPlaylistVariantInfos(entry.text, entry.finalUrl)
+        assertEquals(listOf(1080, 720, 480), variants.map { it.height })
+        assertEquals("${srv.baseUrl}/hls/ep99/1080p.m3u8", variants[0].url)
+        assertEquals("${srv.baseUrl}/hls/ep99/720p.m3u8", variants[1].url)
+        assertEquals("${srv.baseUrl}/hls/ep99/480p.m3u8", variants[2].url)
+    }
+
+    // ===================== Deep-audit fixes: Prefetch IOException fails over to backup mirror instead of ABORTED_STALE =====================
+
+    @Test
+    fun `HydraxInterceptor background prefetch retries on backup mirror after primary IOException instead of aborting`() {
+        val frag = HydraxPure.FRAGMENT_SIZE.toInt()
+        val totalSize = (frag * 3).toLong()
+        val seg0Data = ByteArray(frag) { ((it * 7 + 3) and 0xFF).toByte() }
+        val seg1Data = ByteArray(frag) { ((it * 11 + 9) and 0xFF).toByte() }
+        val md5Id = 7001
+        val resId = 1080
+        val seg0Tok = HydraxCrypto.segmentToken("/mp4/$md5Id/$resId/$totalSize/${HydraxPure.FRAGMENT_SIZE}/0", totalSize)
+        val seg1Tok = HydraxCrypto.segmentToken("/mp4/$md5Id/$resId/$totalSize/${HydraxPure.FRAGMENT_SIZE}/1", totalSize)
+        val backupSeg1Delivered = CountDownLatch(1)
+        val backupSeg1Hits = AtomicInteger(0)
+
+        // Primary serves seg0 cleanly, then abruptly closes socket (IOException!) on seg1 prefetch
+        val primarySrv = startServer { ex ->
+            val t = ex.path.removePrefix("/sora/$totalSize/")
+            if (t == seg0Tok) {
+                ex.sendHeaders(200, seg0Data.size.toLong())
+                ex.body.write(seg0Data)
+                ex.body.flush()
+            } else {
+                // Abrupt socket drop without headers -> OkHttp throws EOFException (IOException)!
+                ex.close()
+            }
+        }
+        // Backup serves seg1 cleanly
+        val backupSrv = startServer { ex ->
+            val t = ex.path.removePrefix("/sora/$totalSize/")
+            if (t == seg1Tok) {
+                backupSeg1Hits.incrementAndGet()
+                ex.sendHeaders(200, seg1Data.size.toLong())
+                ex.body.write(seg1Data)
+                ex.body.flush()
+                backupSeg1Delivered.countDown()
+            } else {
+                ex.sendHeaders(200, seg0Data.size.toLong())
+                ex.body.write(seg0Data)
+                ex.body.flush()
+            }
+        }
+
+        HydraxInterceptor.registerDomainPool(
+            primarySrv.baseUrl, md5Id, resId, totalSize,
+            listOf(primarySrv.baseUrl, backupSrv.baseUrl)
+        )
+        val relayUrl = "https://${HydraxExtractor.RELAY_HOST}/video.mp4?base=${primarySrv.baseUrl}&md5=$md5Id&res=$resId&size=$totalSize"
+
+        // Read seg0 -> triggers background prefetch of seg1; primary drops TCP -> MUST fail over to backupSrv!
+        HydraxInterceptor.intercept(
+            fakeChain(Request.Builder().url(relayUrl).header("Range", "bytes=0-1023").build())
+        ).use { resp ->
+            assertEquals(206, resp.code)
+            assertArrayEquals(seg0Data.copyOfRange(0, 1024), resp.body.bytes())
+        }
+
+        assertTrue("Background prefetch must fail over to backup mirror on primary IOException", backupSeg1Delivered.await(4, TimeUnit.SECONDS))
+        assertTrue(backupSeg1Hits.get() >= 1)
+
+        // Reading seg1 now hits warm RAM cache cleanly!
+        val seg1Start = frag.toLong()
+        HydraxInterceptor.intercept(
+            fakeChain(Request.Builder().url(relayUrl).header("Range", "bytes=$seg1Start-${seg1Start + 2047}").build())
+        ).use { resp ->
+            assertEquals(206, resp.code)
+            assertArrayEquals(seg1Data.copyOfRange(0, 2048), resp.body.bytes())
+        }
+    }
+
+    // ===================== Deep-audit fixes: FE background prefetch retries after transient IOException =====================
+
+    @Test
+    fun `FeHlsEngine background prefetch retries on fresh socket after transient IOException instead of aborting`() {
+        val (wrapped0, clean0) = makePngWrappedTs(tsPacketCount = 16, seed = 3)
+        val (wrapped1, clean1) = makePngWrappedTs(tsPacketCount = 16, seed = 7)
+        val seg1Attempts = AtomicInteger(0)
+        val seg1Succeeded = CountDownLatch(1)
+
+        val srv = startServer { ex ->
+            when (ex.path) {
+                "/cdn2.nonprofitimgs.asia/p_seg0.png" -> {
+                    ex.sendHeaders(200, wrapped0.size.toLong(), mapOf("Content-Type" to "image/png"))
+                    ex.body.write(wrapped0)
+                    ex.body.flush()
+                }
+                "/cdn2.nonprofitimgs.asia/p_seg1.png" -> {
+                    if (seg1Attempts.incrementAndGet() == 1) {
+                        // First prefetch attempt hits abrupt TCP drop (IOException)
+                        ex.close()
+                    } else {
+                        ex.sendHeaders(200, wrapped1.size.toLong(), mapOf("Content-Type" to "image/png"))
+                        ex.body.write(wrapped1)
+                        ex.body.flush()
+                        seg1Succeeded.countDown()
+                    }
+                }
+                else -> ex.sendHeaders(404, 0)
+            }
+        }
+
+        val playlistUrl = "${srv.baseUrl}/m3u8/prefetch_retry.m3u8"
+        val playlistText = """
+            #EXTM3U
+            #EXT-X-VERSION:3
+            #EXTINF:4.0,
+            ${srv.baseUrl}/cdn2.nonprofitimgs.asia/p_seg0.png
+            #EXTINF:4.0,
+            ${srv.baseUrl}/cdn2.nonprofitimgs.asia/p_seg1.png
+            #EXT-X-ENDLIST
+        """.trimIndent()
+        FeHlsEngine.registerMediaPlaylist(playlistUrl, playlistText, emptyMap(), warmFirstSegment = false)
+
+        // Serving seg0 triggers background prefetch for seg1 -> attempt 1 drops -> MUST retry on attempt 2!
+        FeHlsEngine.serveSegmentOrNull(
+            Request.Builder().url("${srv.baseUrl}/cdn2.nonprofitimgs.asia/p_seg0.png").build()
+        )!!.use {
+            assertArrayEquals(clean0, it.body.bytes())
+        }
+
+        assertTrue("FE background prefetch must retry after transient IOException", seg1Succeeded.await(4, TimeUnit.SECONDS))
+        assertTrue(seg1Attempts.get() >= 2)
+
+        // Now seg1 serves straight from RAM cache without hitting network again!
+        val beforeHits = seg1Attempts.get()
+        FeHlsEngine.serveSegmentOrNull(
+            Request.Builder().url("${srv.baseUrl}/cdn2.nonprofitimgs.asia/p_seg1.png").build()
+        )!!.use {
+            assertArrayEquals(clean1, it.body.bytes())
+        }
+        assertEquals("Prefetched seg1 must be served from RAM cache", beforeHits, seg1Attempts.get())
+    }
+
+    // ===================== Deep-audit fixes: Same-playlist warmUp seg0 cancelled on mid-episode resume seek =====================
+
+    @Test
+    fun `FeHlsEngine cancels stale same-playlist warmUp seg0 on mid-episode seek while protecting next-episode warmUp`() {
+        val (wrapped, cleanTs) = makePngWrappedTs(tsPacketCount = 16, seed = 9)
+        val seg0Started = CountDownLatch(1)
+        val seg0Aborted = CountDownLatch(1)
+        val releaseNextEp = CountDownLatch(1)
+        val nextEpCompleted = CountDownLatch(1)
+
+        val srv = startServer { ex ->
+            when {
+                ex.path == "/cdn2.nonprofitimgs.asia/ep1_seg0.png" -> {
+                    seg0Started.countDown()
+                    try {
+                        // Slowly trickle headers/body until client cancels stale warm-up
+                        ex.sendHeaders(200, wrapped.size.toLong(), mapOf("Content-Type" to "image/png"))
+                        ex.body.write(wrapped, 0, 16)
+                        ex.body.flush()
+                        for (i in 0 until 80) {
+                            Thread.sleep(50)
+                            ex.body.write(0)
+                            ex.body.flush()
+                        }
+                    } catch (_: Exception) {
+                        seg0Aborted.countDown()
+                    }
+                }
+                ex.path == "/cdn2.nonprofitimgs.asia/ep2_seg0.png" -> {
+                    releaseNextEp.await(3, TimeUnit.SECONDS)
+                    ex.sendHeaders(200, wrapped.size.toLong(), mapOf("Content-Type" to "image/png"))
+                    ex.body.write(wrapped)
+                    ex.body.flush()
+                    nextEpCompleted.countDown()
+                }
+                else -> {
+                    ex.sendHeaders(200, wrapped.size.toLong(), mapOf("Content-Type" to "image/png"))
+                    ex.body.write(wrapped)
+                    ex.body.flush()
+                }
+            }
+        }
+
+        val ep1Url = "${srv.baseUrl}/m3u8/ep1.m3u8"
+        val ep1Text = buildString {
+            append("#EXTM3U\n#EXT-X-VERSION:3\n")
+            for (i in 0..10) {
+                append("#EXTINF:4.0,\n${srv.baseUrl}/cdn2.nonprofitimgs.asia/ep1_seg$i.png\n")
+            }
+            append("#EXT-X-ENDLIST\n")
+        }
+        val ep2Url = "${srv.baseUrl}/m3u8/ep2.m3u8"
+        val ep2Text = "#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:4.0,\n${srv.baseUrl}/cdn2.nonprofitimgs.asia/ep2_seg0.png\n#EXT-X-ENDLIST\n"
+
+        // Start ep1 warm-up (starts slow ep1_seg0 with isWarmUpPrefetch=true) and cross-ep ep2 warm-up
+        FeHlsEngine.registerMediaPlaylist(ep1Url, ep1Text, emptyMap(), warmFirstSegment = true)
+        assertTrue("Expected ep1_seg0 warm-up to start", seg0Started.await(3, TimeUnit.SECONDS))
+        FeHlsEngine.registerMediaPlaylist(ep2Url, ep2Text, emptyMap(), warmFirstSegment = true)
+
+        // User resumes ep1 at seg 8 -> MUST cancel stale same-playlist ep1_seg0 while keeping ep2_seg0 alive!
+        FeHlsEngine.serveSegmentOrNull(
+            Request.Builder().url("${srv.baseUrl}/cdn2.nonprofitimgs.asia/ep1_seg8.png").build()
+        )!!.use {
+            assertArrayEquals(cleanTs, it.body.bytes())
+        }
+        assertTrue("Stale same-playlist warmUp ep1_seg0 MUST be cancelled on resume seek", seg0Aborted.await(3, TimeUnit.SECONDS))
+
+        // Cross-episode ep2_seg0 warm-up MUST still complete unharmed!
+        releaseNextEp.countDown()
+        assertTrue("Cross-episode warmUp ep2_seg0 must NOT be cancelled", nextEpCompleted.await(3, TimeUnit.SECONDS))
+    }
+
+    // ===================== Deep-audit fixes: Hydrax SegmentSource concurrent read + close never corrupts pool =====================
+
+    @Test
+    fun `HydraxInterceptor SegmentSource handles concurrent multi-threaded close cleanly without double detach`() {
+        val frag = HydraxPure.FRAGMENT_SIZE.toInt()
+        val totalSize = frag.toLong()
+        val segData = ByteArray(frag) { ((it * 29 + 11) and 0xFF).toByte() }
+        val md5Id = 7002
+        val resId = 1080
+        val srv = startServer { ex ->
+            ex.sendHeaders(200, segData.size.toLong())
+            ex.body.write(segData)
+            ex.body.flush()
+        }
+        val relayUrl = "https://${HydraxExtractor.RELAY_HOST}/video.mp4?base=${srv.baseUrl}&md5=$md5Id&res=$resId&size=$totalSize"
+
+        val resp = HydraxInterceptor.intercept(
+            fakeChain(Request.Builder().url(relayUrl).header("Range", "bytes=0-65535").build())
+        )
+        val body = resp.body
+        val src = body.source()
+        // Read first 4 KiB then concurrently close from 6 threads
+        val prefix = src.readByteArray(4096)
+        assertArrayEquals(segData.copyOfRange(0, 4096), prefix)
+
+        val go = CountDownLatch(1)
+        val done = CountDownLatch(6)
+        repeat(6) {
+            Thread {
+                go.await(2, TimeUnit.SECONDS)
+                runCatching { resp.close() }
+                done.countDown()
+            }.start()
+        }
+        go.countDown()
+        assertTrue(done.await(3, TimeUnit.SECONDS))
+
+        // Subsequent full read must still return uncorrupted bytes
+        HydraxInterceptor.intercept(
+            fakeChain(Request.Builder().url(relayUrl).header("Range", "bytes=0-8191").build())
+        ).use { r2 ->
+            assertEquals(206, r2.code)
+            assertArrayEquals(segData.copyOfRange(0, 8192), r2.body.bytes())
+        }
+    }
+
+    // ===================== Adversarial review regressions =====================
+
+    @Test
+    fun `executeFeVideoInterceptor closes response and rethrows IOException on multi-chunk header TCP RST and handles 206 Content-Range plus BOM file playlist`() {
+        // Case 1: Realistic 22610-byte PNG wrapper fails with TCP RST at byte 16384 (mid-header)
+        val fullPngHeader = ByteArray(FeStreamHealth.EXPECTED_TS_OFFSET).apply {
+            val magic = byteArrayOf(0x89.toByte(), 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)
+            System.arraycopy(magic, 0, this, 0, magic.size)
+        }
+        val tsPayload = ByteArray(10 * 188) { idx ->
+            if (idx % 188 == 0) 0x47.toByte() else ((idx * 17 + 3) and 0xFF).toByte()
+        }
+        val fullWrapped = ByteArray(fullPngHeader.size + tsPayload.size)
+        System.arraycopy(fullPngHeader, 0, fullWrapped, 0, fullPngHeader.size)
+        System.arraycopy(tsPayload, 0, fullWrapped, fullPngHeader.size, tsPayload.size)
+
+        run {
+            val bodyClosed = AtomicBoolean(false)
+            val rstSource = object : Source {
+                private var pos = 0
+                override fun read(sink: Buffer, byteCount: Long): Long {
+                    if (pos >= 16384) throw IOException("Simulated TCP RST at byte $pos")
+                    val chunk = minOf(byteCount.toInt(), 4096, 16384 - pos)
+                    sink.write(fullWrapped, pos, chunk)
+                    pos += chunk
+                    return chunk.toLong()
+                }
+                override fun timeout(): Timeout = Timeout.NONE
+                override fun close() {
+                    bodyClosed.set(true)
+                }
+            }
+            val req = Request.Builder()
+                .url("http://127.0.0.1:9/cdn2.nonprofitimgs.asia/mid_header_rst.png")
+                .build()
+            val chain = object : Interceptor.Chain {
+                override fun request(): Request = req
+                override fun proceed(request: Request): Response {
+                    val body = object : ResponseBody() {
+                        override fun contentType() = "image/png".toMediaTypeOrNull()
+                        override fun contentLength() = fullWrapped.size.toLong()
+                        override fun source() = rstSource.buffer()
+                        override fun close() {
+                            bodyClosed.set(true)
+                            super.close()
+                        }
+                    }
+                    return Response.Builder()
+                        .request(request)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .header("Content-Length", fullWrapped.size.toString())
+                        .body(body)
+                        .build()
+                }
+                override fun connection(): Connection? = null
+                override fun call(): Call = throw UnsupportedOperationException()
+                override fun connectTimeoutMillis(): Int = 5000
+                override fun withConnectTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain = this
+                override fun readTimeoutMillis(): Int = 5000
+                override fun withReadTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain = this
+                override fun writeTimeoutMillis(): Int = 5000
+                override fun withWriteTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain = this
+            }
+
+            var thrown: IOException? = null
+            try {
+                executeFeVideoInterceptor(chain, "FeTest") { OkHttpClient() }
+            } catch (e: IOException) {
+                thrown = e
+            }
+            assertNotNull("Multi-chunk mid-header IOException MUST propagate", thrown)
+            assertTrue("Response body MUST be closed on IOException cleanup", bodyClosed.get())
+        }
+
+        // Case 2: Pass-through 206 Partial Content updates Content-Range cleanly after stripping PNG wrapper
+        run {
+            val req = Request.Builder()
+                .url("http://127.0.0.1:9/cdn2.nonprofitimgs.asia/passthrough_206.png")
+                .header("Range", "bytes=0-")
+                .build()
+            val chain = object : Interceptor.Chain {
+                override fun request(): Request = req
+                override fun proceed(request: Request): Response =
+                    Response.Builder()
+                        .request(request)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(206)
+                        .message("Partial Content")
+                        .header("Content-Length", fullWrapped.size.toString())
+                        .header("Content-Range", "bytes 0-${fullWrapped.size - 1}/${fullWrapped.size}")
+                        .body(fullWrapped.toResponseBody("image/png".toMediaTypeOrNull()))
+                        .build()
+                override fun connection(): Connection? = null
+                override fun call(): Call = throw UnsupportedOperationException()
+                override fun connectTimeoutMillis(): Int = 5000
+                override fun withConnectTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain = this
+                override fun readTimeoutMillis(): Int = 5000
+                override fun withReadTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain = this
+                override fun writeTimeoutMillis(): Int = 5000
+                override fun withWriteTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain = this
+            }
+            executeFeVideoInterceptor(chain, "FeTest") { OkHttpClient() }.use { resp ->
+                assertEquals(206, resp.code)
+                assertEquals("bytes 0-${tsPayload.size - 1}/${tsPayload.size}", resp.header("Content-Range"))
+                assertArrayEquals(tsPayload, resp.body.bytes())
+            }
+        }
+
+        // Case 3: Pass-through /file/ playlist with UTF-8 BOM + text/plain + Set-Cookie gets indexed & cached!
+        run {
+            val bomPlaylist = "\uFEFF#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:4.0,\nhttp://127.0.0.1:9/cdn2.nonprofitimgs.asia/bom_seg0.png\n#EXT-X-ENDLIST\n"
+            val req = Request.Builder()
+                .url("https://pl.vlogphim.net/file/bom_hash_77")
+                .build()
+            val chain = object : Interceptor.Chain {
+                override fun request(): Request = req
+                override fun proceed(request: Request): Response =
+                    Response.Builder()
+                        .request(request)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .header("Content-Type", "text/plain")
+                        .header("Set-Cookie", "bom_ck=ok42; Path=/")
+                        .body(bomPlaylist.toResponseBody("text/plain".toMediaTypeOrNull()))
+                        .build()
+                override fun connection(): Connection? = null
+                override fun call(): Call = throw UnsupportedOperationException()
+                override fun connectTimeoutMillis(): Int = 5000
+                override fun withConnectTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain = this
+                override fun readTimeoutMillis(): Int = 5000
+                override fun withReadTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain = this
+                override fun writeTimeoutMillis(): Int = 5000
+                override fun withWriteTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain = this
+            }
+            executeFeVideoInterceptor(chain, "FeTest") { OkHttpClient() }.use { resp ->
+                assertEquals(200, resp.code)
+                assertEquals(bomPlaylist, resp.body.source().readUtf8())
+            }
+            val cached = FeHlsEngine.getCachedPlaylistEntry("https://pl.vlogphim.net/file/bom_hash_77")
+            assertNotNull("Pass-through /file/ playlist with UTF-8 BOM must be indexed & cached", cached)
+            assertEquals("bom_ck=ok42", cached!!.mergedCookies)
+        }
+    }
+
+    @Test
+    fun `executeFeVideoInterceptor preserves Origin on pl_vlogphim when stripping mismatched authority`() {
+        var seenAuthority: String? = "unset"
+        var seenOrigin: String? = "unset"
+        val req = Request.Builder()
+            .url("https://pl.vlogphim.net/file/test123")
+            .header("authority", "old.example.com")
+            .header("Origin", "https://anime47.best")
+            .build()
+        val chain = object : Interceptor.Chain {
+            override fun request(): Request = req
+            override fun proceed(request: Request): Response {
+                seenAuthority = request.header("authority")
+                seenOrigin = request.header("Origin")
+                return Response.Builder()
+                    .request(request)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body("ok".toResponseBody("text/plain".toMediaTypeOrNull()))
+                    .build()
+            }
+            override fun connection(): Connection? = null
+            override fun call(): Call = throw UnsupportedOperationException()
+            override fun connectTimeoutMillis(): Int = 5000
+            override fun withConnectTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain = this
+            override fun readTimeoutMillis(): Int = 5000
+            override fun withReadTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain = this
+            override fun writeTimeoutMillis(): Int = 5000
+            override fun withWriteTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain = this
+        }
+        executeFeVideoInterceptor(chain, "FeTest") { OkHttpClient() }.use {
+            assertEquals(200, it.code)
+        }
+        assertNull("Mismatched authority header must be stripped", seenAuthority)
+        assertEquals("Origin header on pl.vlogphim.net MUST be preserved", "https://anime47.best", seenOrigin)
+    }
+
+    @Test
+    fun `FeHlsEngine warmUpFromPlaylist preserves mergedCookies and upgrades inflight warmSegments=false to true`() {
+        val (wrapped0, clean0) = makePngWrappedTs(tsPacketCount = 12, seed = 17)
+        val masterLatch = CountDownLatch(1)
+        val seg0Fetched = CountDownLatch(1)
+        val variantBody = """
+            #EXTM3U
+            #EXT-X-VERSION:3
+            #EXTINF:4.0,
+            __BASE__/cdn2.nonprofitimgs.asia/upgrade_seg0.png
+            #EXT-X-ENDLIST
+        """.trimIndent()
+        val masterBody = """
+            #EXTM3U
+            #EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1920x1080
+            /m3u8/upgrade/1080.m3u8
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+
+        lateinit var srv: MiniHttpServer
+        srv = startServer { ex ->
+            when (ex.path) {
+                "/file/cookie_master" -> {
+                    ex.sendHeaders(
+                        200,
+                        masterBody.size.toLong(),
+                        mapOf(
+                            "Content-Type" to "application/vnd.apple.mpegurl",
+                            "Set-Cookie" to "cf_clearance=fresh_tok_99; Path=/"
+                        )
+                    )
+                    ex.body.write(masterBody)
+                    ex.body.flush()
+                }
+                "/file/upgrade_master" -> {
+                    masterLatch.await(3, TimeUnit.SECONDS)
+                    ex.sendHeaders(200, masterBody.size.toLong(), mapOf("Content-Type" to "application/vnd.apple.mpegurl"))
+                    ex.body.write(masterBody)
+                    ex.body.flush()
+                }
+                "/m3u8/upgrade/1080.m3u8" -> {
+                    val vBytes = variantBody.replace("__BASE__", srv.baseUrl).toByteArray(Charsets.UTF_8)
+                    ex.sendHeaders(200, vBytes.size.toLong(), mapOf("Content-Type" to "application/vnd.apple.mpegurl"))
+                    ex.body.write(vBytes)
+                    ex.body.flush()
+                }
+                "/cdn2.nonprofitimgs.asia/upgrade_seg0.png" -> {
+                    ex.sendHeaders(200, wrapped0.size.toLong(), mapOf("Content-Type" to "image/png"))
+                    ex.body.write(wrapped0)
+                    ex.body.flush()
+                    seg0Fetched.countDown()
+                }
+                else -> ex.sendHeaders(404, 0)
+            }
+        }
+
+        // Part 1: fetchPlaylistSync captures mergedCookies; warmUpFromPlaylist MUST NOT wipe it!
+        val cookieUrl = "${srv.baseUrl}/file/cookie_master"
+        val fetched = FeHlsEngine.fetchPlaylistSync(cookieUrl, emptyMap())!!
+        assertEquals("cf_clearance=fresh_tok_99", fetched.mergedCookies)
+        FeHlsEngine.warmUpFromPlaylist(cookieUrl, fetched.text, mapOf("Cookie" to fetched.mergedCookies!!), warmSegments = false, finalUrl = fetched.finalUrl)
+        val afterWarm = FeHlsEngine.getCachedPlaylistEntry(cookieUrl)!!
+        assertEquals("warmUpFromPlaylist must NOT wipe mergedCookies from playlistCache", "cf_clearance=fresh_tok_99", afterWarm.mergedCookies)
+
+        // Part 2: warmUpUrlAsync(warmSegments=false) starts inflight fetch; before it finishes,
+        // HY fails and warmUpUrlAsync(warmSegments=true) arrives -> MUST upgrade inflight & warm seg0!
+        val upgradeUrl = "${srv.baseUrl}/file/upgrade_master"
+        FeHlsEngine.warmUpUrlAsync(upgradeUrl, emptyMap(), warmSegments = false)
+        Thread.sleep(60)
+        FeHlsEngine.warmUpUrlAsync(upgradeUrl, emptyMap(), warmSegments = true)
+        masterLatch.countDown()
+
+        assertTrue("Upgraded warmUpUrlAsync(warmSegments=true) must warm seg0 once inflight master finishes", seg0Fetched.await(4, TimeUnit.SECONDS))
+        FeHlsEngine.serveSegmentOrNull(
+            Request.Builder().url("${srv.baseUrl}/cdn2.nonprofitimgs.asia/upgrade_seg0.png").build()
+        )!!.use {
+            assertArrayEquals(clean0, it.body.bytes())
+        }
+    }
+
+    @Test
+    fun `FeHlsEngine getCachedPlaylistResponse warms seg0 immediately after switching from HY within 25s`() {
+        val (wrapped0, clean0) = makePngWrappedTs(tsPacketCount = 12, seed = 23)
+        val seg0Warmed = CountDownLatch(1)
+
+        lateinit var srv: MiniHttpServer
+        srv = startServer { ex ->
+            when (ex.path) {
+                "/cdn2.nonprofitimgs.asia/switch_seg0.png" -> {
+                    ex.sendHeaders(200, wrapped0.size.toLong(), mapOf("Content-Type" to "image/png"))
+                    ex.body.write(wrapped0)
+                    ex.body.flush()
+                    seg0Warmed.countDown()
+                }
+                else -> ex.sendHeaders(404, 0)
+            }
+        }
+
+        // Simulate HY actively streaming 1 second ago while FE variant playlist was pre-cached with warmSegments=false
+        HydraxInterceptor.lastActiveAtMs = System.currentTimeMillis()
+        FeHlsEngine.lastActiveAtMs = 0L
+        val variantUrl = "${srv.baseUrl}/m3u8/switch/720.m3u8"
+        val variantText = "#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:4.0,\n${srv.baseUrl}/cdn2.nonprofitimgs.asia/switch_seg0.png\n#EXT-X-ENDLIST\n"
+        FeHlsEngine.warmUpFromPlaylist(variantUrl, variantText, emptyMap(), warmSegments = false)
+        assertFalse("Seg0 must stay cold while HY is preferred and warmSegments=false", seg0Warmed.await(150, TimeUnit.MILLISECONDS))
+
+        // User manually switches to FE 720p -> ExoPlayer fetches cached variant playlist -> seg0 MUST warm immediately!
+        val resp = FeHlsEngine.getCachedPlaylistResponse(Request.Builder().url(variantUrl).build())
+        assertNotNull(resp)
+        resp!!.use { assertEquals(200, it.code) }
+        assertTrue("Switching to FE cached playlist must immediately warm seg0 despite recent HY activity", seg0Warmed.await(4, TimeUnit.SECONDS))
+
+        FeHlsEngine.serveSegmentOrNull(
+            Request.Builder().url("${srv.baseUrl}/cdn2.nonprofitimgs.asia/switch_seg0.png").build()
+        )!!.use {
+            assertArrayEquals(clean0, it.body.bytes())
+        }
+    }
+
+    @Test
+    fun `FeHlsEngine fetchPlaylistSync caps chunked oversized responses at 512 KiB without buffering entire stream`() {
+        val srv = startServer { ex ->
+            val sb = StringBuilder()
+            sb.append("HTTP/1.1 200 OK\r\n")
+            sb.append("Transfer-Encoding: chunked\r\n")
+            sb.append("Content-Type: application/vnd.apple.mpegurl\r\n")
+            sb.append("Connection: close\r\n\r\n")
+            ex.body.write(sb.toString().toByteArray(Charsets.ISO_8859_1))
+            val chunk = ByteArray(64 * 1024) { 'A'.code.toByte() }
+            val chunkHdr = "${chunk.size.toString(16)}\r\n".toByteArray(Charsets.ISO_8859_1)
+            val crlf = "\r\n".toByteArray(Charsets.ISO_8859_1)
+            try {
+                // Stream 2 MiB chunked (> 512 KiB cap)
+                repeat(32) {
+                    ex.body.write(chunkHdr)
+                    ex.body.write(chunk)
+                    ex.body.write(crlf)
+                    ex.body.flush()
+                }
+                ex.body.write("0\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
+                ex.body.flush()
+            } catch (_: Exception) {
+                // Expected when client closes early after hitting 512 KiB cap
+            }
+        }
+
+        val entry = FeHlsEngine.fetchPlaylistSync("${srv.baseUrl}/file/giant_chunked", emptyMap())
+        assertNull("Chunked response exceeding 512 KiB cap MUST return null safely", entry)
+    }
+
+    @Test
+    fun `executeFeVideoInterceptor fallback strips stale Content-Encoding and slices Range cleanly`() {
+        val (wrapped, cleanTs) = makePngWrappedTs(tsPacketCount = 10, seed = 31)
+        val garbage = ByteArray(1024) { 0x55 }
+        val hits = AtomicInteger(0)
+        // Request #1 goes to FeHlsEngine.serveSegmentOrNull -> receives garbage -> PASS_THROUGH;
+        // fallback OkHttpClient hits request #2 -> receives valid PNG-wrapped MPEG-TS!
+        val srv2 = startServer { ex ->
+            if (hits.incrementAndGet() == 1) {
+                ex.sendHeaders(200, garbage.size.toLong(), mapOf("Content-Type" to "image/png"))
+                ex.body.write(garbage)
+                ex.body.flush()
+            } else {
+                ex.sendHeaders(200, wrapped.size.toLong(), mapOf("Content-Type" to "image/png"))
+                ex.body.write(wrapped)
+                ex.body.flush()
+            }
+        }
+        val segUrl2 = "${srv2.baseUrl}/cdn2.nonprofitimgs.asia/fallback_range2.png"
+        val req2 = Request.Builder().url(segUrl2).header("Range", "bytes=188-563").build()
+        val chain2 = object : Interceptor.Chain {
+            override fun request(): Request = req2
+            override fun proceed(request: Request): Response =
+                Response.Builder()
+                    .request(request)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .header("Content-Encoding", "gzip")
+                    .header("Content-Length", garbage.size.toString())
+                    .body(garbage.toResponseBody("image/png".toMediaTypeOrNull()))
+                    .build()
+            override fun connection(): Connection? = null
+            override fun call(): Call = throw UnsupportedOperationException()
+            override fun connectTimeoutMillis(): Int = 5000
+            override fun withConnectTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain = this
+            override fun readTimeoutMillis(): Int = 5000
+            override fun withReadTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain = this
+            override fun writeTimeoutMillis(): Int = 5000
+            override fun withWriteTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain = this
+        }
+
+        executeFeVideoInterceptor(chain2, "FeTest") { OkHttpClient() }.use { resp ->
+            assertEquals(206, resp.code)
+            assertNull("Stale Content-Encoding header must be stripped on fallback", resp.header("Content-Encoding"))
+            assertEquals("bytes 188-563/${cleanTs.size}", resp.header("Content-Range"))
+            assertArrayEquals(cleanTs.copyOfRange(188, 564), resp.body.bytes())
+        }
     }
 }

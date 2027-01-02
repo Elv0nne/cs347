@@ -478,4 +478,182 @@ class FeHlsEngineTest {
         assertEquals(1, pool.spareCount())
         assertFalse(seg.copyToSink(0, 512, sink))
     }
+
+    @Test
+    fun `parseMasterPlaylistVariantInfos splits FE qualities highest first, handles cinema ratios, AVERAGE-BANDWIDTH, and deduplicates`() {
+        val master = """
+            #EXTM3U
+            #EXT-X-VERSION:3
+            #EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=700000,BANDWIDTH=900000,RESOLUTION=854x480
+            /m3u8/ep1/480?sig=a
+            #EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=2400000,BANDWIDTH=3400000,RESOLUTION=1920x800
+            /m3u8/ep1/1080_hi?sig=b
+            #EXT-X-STREAM-INF:BANDWIDTH=2600000,RESOLUTION=1920x1080
+            /m3u8/ep1/1080_lo?sig=b2
+            #EXT-X-STREAM-INF:BANDWIDTH=1600000,RESOLUTION=1280x540
+            https://pl.vlogphim.net/m3u8/ep1/720?sig=c
+            #EXT-X-STREAM-INF:BANDWIDTH=450000,RESOLUTION=640x360
+            360.m3u8
+        """.trimIndent()
+
+        val variants = FeHlsPure.parseMasterPlaylistVariantInfos(master, "https://pl.vlogphim.net/hls/master.m3u8")
+        assertEquals(4, variants.size)
+        // Highest bandwidth 1080p wins dedup & cinema 1920x800 normalizes cleanly to 1080p
+        assertEquals(1080, variants[0].height)
+        assertEquals(3400000, variants[0].bandwidth)
+        assertEquals("https://pl.vlogphim.net/m3u8/ep1/1080_hi?sig=b", variants[0].url)
+        // Cinema 1280x540 normalizes to 720p
+        assertEquals(720, variants[1].height)
+        assertEquals("https://pl.vlogphim.net/m3u8/ep1/720?sig=c", variants[1].url)
+        // 480p reads BANDWIDTH (900000), not AVERAGE-BANDWIDTH (700000)
+        assertEquals(480, variants[2].height)
+        assertEquals(900000, variants[2].bandwidth)
+        // Relative URI resolved against master base directory
+        assertEquals(360, variants[3].height)
+        assertEquals("https://pl.vlogphim.net/hls/360.m3u8", variants[3].url)
+        assertTrue(variants.none { it.hasSeparateAudio })
+    }
+
+    @Test
+    fun `parseMasterPlaylistVariantInfos infers heights from NAME, URL, or bandwidth and detects external audio groups`() {
+        val noResMaster = """
+            #EXTM3U
+            #EXT-X-STREAM-INF:BANDWIDTH=1500000,NAME="720p"
+            /m3u8/1/a
+            #EXT-X-STREAM-INF:BANDWIDTH=3000000
+            /m3u8/1/1080p?sig=x
+        """.trimIndent()
+        val inferred = FeHlsPure.parseMasterPlaylistVariantInfos(noResMaster, "https://pl.vlogphim.net/file/abc")
+        assertEquals(listOf(1080, 720), inferred.map { it.height })
+
+        val bwOnlyMaster = """
+            #EXTM3U
+            #EXT-X-STREAM-INF:BANDWIDTH=2800000
+            /m3u8/1/hi
+            #EXT-X-STREAM-INF:BANDWIDTH=1300000
+            /m3u8/1/med
+            #EXT-X-STREAM-INF:BANDWIDTH=400000
+            /m3u8/1/lo
+        """.trimIndent()
+        val fromBw = FeHlsPure.parseMasterPlaylistVariantInfos(bwOnlyMaster, "https://pl.vlogphim.net/file/abc")
+        assertEquals(listOf(1080, 720, 360), fromBw.map { it.height })
+
+        // RFC 8216 external audio track with URI="..." -> marks hasSeparateAudio so we never drop audio
+        val externalAudioMaster = """
+            #EXTM3U
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Japanese",DEFAULT=YES,URI="/m3u8/1/audio.m3u8"
+            #EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1920x1080,AUDIO="aud"
+            /m3u8/1/video_1080.m3u8
+        """.trimIndent()
+        val extAudioVariants = FeHlsPure.parseMasterPlaylistVariantInfos(externalAudioMaster, "https://pl.vlogphim.net/file/abc")
+        assertEquals(1, extAudioVariants.size)
+        assertTrue(extAudioVariants[0].hasSeparateAudio)
+
+        // Muxed EXT-X-MEDIA without URI + separate SUBTITLES URI -> NOT external audio, safe to split!
+        val muxedMaster = """
+            #EXTM3U
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Japanese",DEFAULT=YES
+            #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="Vietnamese",URI="/sub/vi.m3u8"
+            #EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1920x1080,AUDIO="aud",SUBTITLES="subs"
+            /m3u8/1/1080.m3u8
+        """.trimIndent()
+        val muxedVariants = FeHlsPure.parseMasterPlaylistVariantInfos(muxedMaster, "https://pl.vlogphim.net/file/abc")
+        assertEquals(1, muxedVariants.size)
+        assertFalse(muxedVariants[0].hasSeparateAudio)
+    }
+
+    @Test
+    fun `computeFeMemoryProfile caps largeHeap TVs using real physical RAM (TCL 2_4GB TV calibration)`() {
+        // TCL Android TV: largeHeap=512 MB, real MemTotal=2393 MB -> capped to 288L tier (24 MB)
+        val tclTv = FeHlsPure.computeFeMemoryProfile(heapMb = 512L, cpuCores = 4, totalSystemRamMb = 2393L)
+        assertEquals(24L * 1024 * 1024, tclTv.cacheMaxBytes)
+        assertEquals(6 * 1024 * 1024, tclTv.maxCacheableSegBytes)
+        assertEquals(4, tclTv.prefetchMax)
+
+        // 1.5 GB TV box with largeHeap=512 MB -> capped to 192L tier (14 MB)
+        val lowTv = FeHlsPure.computeFeMemoryProfile(heapMb = 512L, cpuCores = 4, totalSystemRamMb = 1536L)
+        assertEquals(14L * 1024 * 1024, lowTv.cacheMaxBytes)
+
+        // 8 GB flagship -> uncapped (56 MB)
+        val flagship = FeHlsPure.computeFeMemoryProfile(heapMb = 768L, cpuCores = 8, totalSystemRamMb = 8192L)
+        assertEquals(56L * 1024 * 1024, flagship.cacheMaxBytes)
+    }
+
+    @Test
+    fun `FeSegmentSource concurrent close calls detachReader strictly once and promoteToUrgent clears isWarmUpPrefetch`() {
+        val seg = FeProgressiveSegment(isPrefetch = true).apply { isWarmUpPrefetch = true }
+        assertTrue(seg.promoteToUrgent())
+        assertFalse("promoteToUrgent must clear isWarmUpPrefetch", seg.isWarmUpPrefetch)
+
+        val payload = ByteArray(2048) { (it and 0xFF).toByte() }
+        val completed = FeProgressiveSegment.completed(payload)
+        assertTrue(completed.attachReader())
+        val src = FeHlsEngine.FeSegmentSource(completed, startPos = 0, endInclusive = 2047)
+
+        val startLatch = CountDownLatch(1)
+        val doneLatch = CountDownLatch(8)
+        repeat(8) {
+            Thread {
+                startLatch.await(2, TimeUnit.SECONDS)
+                src.close()
+                doneLatch.countDown()
+            }.start()
+        }
+        startLatch.countDown()
+        assertTrue(doneLatch.await(3, TimeUnit.SECONDS))
+        assertEquals("Concurrent close must decrement activeReaderCount exactly once", 0, completed.activeReaderCount)
+    }
+
+    @Test
+    fun `normalizeResolutionHeight preserves 4_3 anime resolutions without downgrading and parseMasterPlaylistVariantInfos handles mixed variants`() {
+        // 4:3 classic anime resolutions must NEVER be downgraded by width tiers!
+        assertEquals(1080, FeHlsPure.normalizeResolutionHeight(1440, 1080))
+        assertEquals(720, FeHlsPure.normalizeResolutionHeight(960, 720))
+        assertEquals(480, FeHlsPure.normalizeResolutionHeight(640, 480))
+        assertEquals(2160, FeHlsPure.normalizeResolutionHeight(2880, 2160))
+        // Ultrawide cinema aspect ratios still normalize up to their standard width tier.
+        assertEquals(1080, FeHlsPure.normalizeResolutionHeight(1920, 800))
+        assertEquals(720, FeHlsPure.normalizeResolutionHeight(1280, 540))
+
+        val classic43Master = """
+            #EXTM3U
+            #EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1440x1080
+            /m3u8/classic/1080.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=960x720
+            /m3u8/classic/720.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x480
+            /m3u8/classic/480.m3u8
+        """.trimIndent()
+        val classicVariants = FeHlsPure.parseMasterPlaylistVariantInfos(classic43Master, "https://pl.vlogphim.net/file/c")
+        assertEquals(listOf(1080, 720, 480), classicVariants.map { it.height })
+
+        // Mixed master playlist where only some variants omit RESOLUTION: infer missing height from BANDWIDTH!
+        val mixedMaster = """
+            #EXTM3U
+            #EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1920x1080
+            /m3u8/mix/1080.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1280x720
+            /m3u8/mix/720.m3u8
+            #EXT-X-STREAM-INF:BANDWIDTH=700000
+            /m3u8/mix/lo.m3u8
+        """.trimIndent()
+        val mixedVariants = FeHlsPure.parseMasterPlaylistVariantInfos(mixedMaster, "https://pl.vlogphim.net/file/m")
+        assertEquals(listOf(1080, 720, 480), mixedVariants.map { it.height })
+
+        // Empty URI="" on EXT-X-MEDIA TYPE=AUDIO must NOT falsely flag external audio!
+        val emptyAudioUriMaster = """
+            #EXTM3U
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Default",URI=""
+            #EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1920x1080,AUDIO="aud"
+            /m3u8/empty/1080.m3u8
+        """.trimIndent()
+        val emptyAudioVariants = FeHlsPure.parseMasterPlaylistVariantInfos(emptyAudioUriMaster, "https://pl.vlogphim.net/file/e")
+        assertEquals(1, emptyAudioVariants.size)
+        assertFalse(emptyAudioVariants[0].hasSeparateAudio)
+
+        // UTF-8 BOM prefixed playlists must be accepted as valid HLS playlists
+        assertTrue(FeHlsPure.isM3u8Playlist("\uFEFF#EXTM3U\n#EXT-X-VERSION:3\n"))
+        assertTrue(FeHlsPure.isM3u8Playlist("  \r\n\uFEFF#EXTM3U"))
+        assertFalse(FeHlsPure.isM3u8Playlist("<html>blocked</html>"))
+    }
 }

@@ -491,7 +491,7 @@ internal class ProgressiveSegment private constructor(
     internal val isBufferAllocated: Boolean get() = _buffer != null
     internal val data: ByteArray
         get() = (_buffer ?: synchronized(lock) {
-            if (released) throw IllegalStateException("ProgressiveSegment buffer accessed after release")
+            if (released || failed) throw IllegalStateException("ProgressiveSegment buffer accessed after release/failure")
             _buffer ?: allocateBufferLocked()
         }).bytes
 
@@ -550,6 +550,7 @@ internal class ProgressiveSegment private constructor(
         val outcome: AtomicReference<Any?> = AtomicReference(null),
         val elapsedMs: AtomicLong = AtomicLong(0L),
         val ttfbMs: AtomicLong = AtomicLong(-1L),
+        val permHttpCode: AtomicInteger = AtomicInteger(0),
         @Volatile var backupBase: String? = null,
         @Volatile var timerFuture: java.util.concurrent.ScheduledFuture<*>? = null
     )
@@ -656,6 +657,8 @@ internal class ProgressiveSegment private constructor(
             if (failed) return false
             cancelled = false
             isUrgent = true
+            isWarmUpPrefetch = false
+            isTailMoovPrefetch = false
             val wasPrefetch = isPrefetch
             isPrefetch = false
             if (wasPrefetch && promotedOnce.compareAndSet(false, true)) {
@@ -873,16 +876,32 @@ internal class ByteLruCache(private val maxBytes: Long) {
 }
 
 /**
- * Dynamic JVM heap pressure guard shared by HY and FE streaming engines.
- * Allows maximum aggressive caching/prefetching when heap headroom is plentiful while
- * self-throttling & trimming caches gracefully under tight memory pressure (zero OOM risk).
+ * Dynamic JVM heap + Linux/Android `/proc/meminfo` (physical RAM & zRAM swap) pressure guard
+ * shared by HY and FE streaming engines.
+ * Allows maximum aggressive caching/prefetching when headroom is plentiful (e.g. TCL 2.4 GB TV
+ * healthy steady state: 667 MB MemAvailable, 285 MB zRAM free -> NORMAL) while self-throttling
+ * & trimming caches gracefully BEFORE kswapd thrashing stutters video or LMKD kills CloudStream.
  */
 internal object MemoryPressureGuard {
     internal enum class PressureLevel { NORMAL, ELEVATED, CRITICAL }
 
+    internal data class ProcMemInfo(
+        val memTotalKb: Long,
+        val memAvailableKb: Long,
+        val swapTotalKb: Long,
+        val swapFreeKb: Long
+    )
+
     private const val CHECK_INTERVAL_MS = 500L
+    private const val SYS_MEM_CHECK_INTERVAL_MS = 2_500L
+    private const val KB_PER_MB = 1024L
+
     @Volatile private var lastCheckMs = 0L
     @Volatile private var cachedLevel = PressureLevel.NORMAL
+    @Volatile private var lastSysCheckMs = 0L
+    @Volatile private var cachedSysMemInfo: ProcMemInfo? = null
+    @Volatile private var procMemInfoUnavailable = false
+    @Volatile private var cachedTotalRamMb: Long = -1L
 
     internal fun assess(maxMemBytes: Long, usedMemBytes: Long): PressureLevel {
         if (maxMemBytes <= 0L) return PressureLevel.NORMAL
@@ -902,6 +921,153 @@ internal object MemoryPressureGuard {
         return freeRatio < 0.09
     }
 
+    /** Zero-regex parser for Linux/Android `/proc/meminfo` (`MemTotal`, `MemAvailable`, `SwapTotal`, `SwapFree`). */
+    internal fun parseProcMemInfo(content: String): ProcMemInfo? {
+        var memTotal = -1L
+        var memAvailable = -1L
+        var memFree = -1L
+        var cached = -1L
+        var buffers = -1L
+        var swapTotal = 0L
+        var swapFree = 0L
+
+        fun extractKb(line: String, prefixLen: Int): Long {
+            var i = prefixLen
+            val n = line.length
+            while (i < n && (line[i] == ' ' || line[i] == '\t')) i++
+            var value = 0L
+            var sawDigit = false
+            while (i < n && line[i] in '0'..'9') {
+                value = value * 10L + (line[i] - '0')
+                sawDigit = true
+                i++
+            }
+            return if (sawDigit) value else -1L
+        }
+
+        for (line in content.lineSequence()) {
+            when {
+                line.startsWith("MemTotal:") -> memTotal = extractKb(line, 9)
+                line.startsWith("MemAvailable:") -> memAvailable = extractKb(line, 13)
+                line.startsWith("MemFree:") -> memFree = extractKb(line, 8)
+                line.startsWith("Cached:") -> cached = extractKb(line, 7)
+                line.startsWith("Buffers:") -> buffers = extractKb(line, 8)
+                line.startsWith("SwapTotal:") -> {
+                    val v = extractKb(line, 10)
+                    if (v >= 0L) swapTotal = v
+                }
+                line.startsWith("SwapFree:") -> {
+                    val v = extractKb(line, 9)
+                    if (v >= 0L) swapFree = v
+                }
+            }
+        }
+        if (memTotal <= 0L) return null
+        // Kernel < 3.14 fallback if MemAvailable is absent: approximate from MemFree + Buffers + Cached.
+        val effectiveAvail = if (memAvailable >= 0L) {
+            memAvailable
+        } else if (memFree >= 0L) {
+            memFree + maxOf(0L, buffers) + maxOf(0L, cached)
+        } else {
+            return null
+        }
+        return ProcMemInfo(
+            memTotalKb = memTotal,
+            memAvailableKb = effectiveAvail.coerceAtMost(memTotal),
+            swapTotalKb = swapTotal,
+            swapFreeKb = swapFree.coerceAtMost(swapTotal)
+        )
+    }
+
+    /**
+     * Classifies Linux/Android OS physical RAM + zRAM swap pressure.
+     * Calibrated for 2.4 GB Android TV (e.g. TCL TV steady state: 2,393 MB total, 667 MB available,
+     * 610/895 MB zRAM used -> NORMAL; tight headroom or nearly full zRAM -> ELEVATED/CRITICAL).
+     */
+    internal fun assessSystemMemory(info: ProcMemInfo?): PressureLevel {
+        if (info == null || info.memTotalKb <= 0L) return PressureLevel.NORMAL
+        val totalMb = info.memTotalKb / KB_PER_MB
+        val availMb = info.memAvailableKb / KB_PER_MB
+        val swapTotalMb = info.swapTotalKb / KB_PER_MB
+        val swapFreeMb = info.swapFreeKb / KB_PER_MB
+
+        val criticalAvailMb = minOf(180L, maxOf(96L, (totalMb * 8L) / 100L))
+        val elevatedAvailMb = minOf(320L, maxOf(150L, (totalMb * 14L) / 100L))
+        val zramCritical = swapTotalMb >= 256L && swapFreeMb < 64L && availMb < 300L
+        val zramElevated = swapTotalMb >= 256L && swapFreeMb < 140L && availMb < 450L
+
+        return when {
+            availMb < criticalAvailMb || zramCritical -> PressureLevel.CRITICAL
+            availMb < elevatedAvailMb || zramElevated -> PressureLevel.ELEVATED
+            else -> PressureLevel.NORMAL
+        }
+    }
+
+    internal fun isSevereSystemMemory(info: ProcMemInfo?): Boolean {
+        if (info == null || info.memTotalKb <= 0L) return false
+        val totalMb = info.memTotalKb / KB_PER_MB
+        val availMb = info.memAvailableKb / KB_PER_MB
+        val swapTotalMb = info.swapTotalKb / KB_PER_MB
+        val swapFreeMb = info.swapFreeKb / KB_PER_MB
+        val severeAvailMb = minOf(110L, maxOf(64L, (totalMb * 5L) / 100L))
+        val severeZram = swapTotalMb >= 256L && swapFreeMb < 32L && availMb < 200L
+        return availMb < severeAvailMb || severeZram
+    }
+
+    internal fun combineLevels(a: PressureLevel, b: PressureLevel): PressureLevel =
+        if (a.ordinal >= b.ordinal) a else b
+
+    private fun readSystemMemInfo(nowMs: Long = System.currentTimeMillis()): ProcMemInfo? {
+        if (procMemInfoUnavailable) return null
+        if (nowMs - lastSysCheckMs < SYS_MEM_CHECK_INTERVAL_MS && lastSysCheckMs > 0L) {
+            return cachedSysMemInfo
+        }
+        lastSysCheckMs = nowMs
+        val file = java.io.File("/proc/meminfo")
+        if (!file.exists() || !file.canRead()) {
+            procMemInfoUnavailable = true
+            return null
+        }
+        val parsed = runCatching {
+            val sb = StringBuilder(1024)
+            file.bufferedReader().use { reader ->
+                var lines = 0
+                var seenTotal = false
+                var seenAvail = false
+                var seenSwapTotal = false
+                var seenSwapFree = false
+                while (lines < 64) {
+                    val line = reader.readLine() ?: break
+                    sb.append(line).append('\n')
+                    when {
+                        line.startsWith("MemTotal:") -> seenTotal = true
+                        line.startsWith("MemAvailable:") -> seenAvail = true
+                        line.startsWith("SwapTotal:") -> seenSwapTotal = true
+                        line.startsWith("SwapFree:") -> seenSwapFree = true
+                    }
+                    lines++
+                    if (seenTotal && seenAvail && seenSwapTotal && seenSwapFree) break
+                }
+            }
+            parseProcMemInfo(sb.toString())
+        }.getOrNull()
+        cachedSysMemInfo = parsed
+        if (parsed != null && cachedTotalRamMb <= 0L) {
+            cachedTotalRamMb = parsed.memTotalKb / KB_PER_MB
+        }
+        return parsed
+    }
+
+    /** Returns device total physical RAM in MiB from `/proc/meminfo`, or `0L` if unavailable (e.g. Windows JVM). */
+    fun totalSystemRamMb(): Long {
+        val cached = cachedTotalRamMb
+        if (cached >= 0L) return cached
+        val info = readSystemMemInfo()
+        val total = info?.let { it.memTotalKb / KB_PER_MB } ?: 0L
+        cachedTotalRamMb = total
+        return total
+    }
+
     /**
      * Maps Android `ComponentCallbacks2.TRIM_MEMORY_*` levels to the fraction of cache budget
      * to retain (`0.0` = clear all, `0.25`/`0.50` = shrink LRU, `null` = no action needed).
@@ -918,7 +1084,8 @@ internal object MemoryPressureGuard {
     fun isSevereNow(): Boolean {
         val rt = Runtime.getRuntime()
         val used = rt.totalMemory() - rt.freeMemory()
-        return isSevereRatio(rt.maxMemory(), used)
+        if (isSevereRatio(rt.maxMemory(), used)) return true
+        return isSevereSystemMemory(readSystemMemInfo())
     }
 
     fun currentLevel(): PressureLevel {
@@ -927,7 +1094,9 @@ internal object MemoryPressureGuard {
         lastCheckMs = now
         val rt = Runtime.getRuntime()
         val used = rt.totalMemory() - rt.freeMemory()
-        val level = assess(rt.maxMemory(), used)
+        val heapLevel = assess(rt.maxMemory(), used)
+        val sysLevel = assessSystemMemory(readSystemMemInfo(now))
+        val level = combineLevels(heapLevel, sysLevel)
         cachedLevel = level
         return level
     }
@@ -1250,16 +1419,38 @@ internal object HydraxPure {
     )
 
     /**
-     * Scales segment LRU cache, buffer pool, prefetch depth, and thread pools to device heap & CPU cores.
-     * Paired with [MemoryPressureGuard] so high-headroom devices (including 2.8-3 GB Android TVs)
-     * get deep zero-stutter lookahead while automatically trimming under memory pressure.
+     * Caps JVM heap tier by physical system RAM (when known from `/proc/meminfo`) so `largeHeap="true"`
+     * on a 2.4 GB Android TV (e.g. TCL 2,393 MB RAM, 512 MB largeHeap) never pushes 44–72 MB of
+     * incompressible video bytes into zRAM.
      */
-    internal fun computeMemoryProfile(heapMb: Long, cpuCores: Int): MemoryProfile {
+    internal fun effectiveHeapMbForSystemRam(heapMb: Long, totalSystemRamMb: Long): Long {
+        if (totalSystemRamMb <= 0L) return heapMb
+        val cap = when {
+            totalSystemRamMb <= 1600L -> 192L
+            totalSystemRamMb <= 2700L -> 288L
+            totalSystemRamMb <= 4200L -> 512L
+            else -> Long.MAX_VALUE
+        }
+        return minOf(heapMb, cap)
+    }
+
+    /**
+     * Scales segment LRU cache, buffer pool, prefetch depth, and thread pools to device heap,
+     * physical RAM (when available), & CPU cores.
+     * Paired with [MemoryPressureGuard] so high-headroom devices get deep zero-stutter lookahead
+     * while 2–2.4 GB Android TVs avoid zRAM thrashing.
+     */
+    internal fun computeMemoryProfile(
+        heapMb: Long,
+        cpuCores: Int,
+        totalSystemRamMb: Long = 0L
+    ): MemoryProfile {
+        val effectiveHeapMb = effectiveHeapMbForSystemRam(heapMb, totalSystemRamMb)
         val safeCores = maxOf(1, cpuCores)
         val midPrefetchThreads = minOf(3, maxOf(2, safeCores / 2))
         val highPrefetchThreads = minOf(4, maxOf(3, safeCores / 2))
         return when {
-            heapMb <= 192L -> MemoryProfile(
+            effectiveHeapMb <= 192L -> MemoryProfile(
                 cacheMaxBytes = 14L * 1024 * 1024,
                 poolMaxSpareBuffers = 1,
                 prefetchMin = 1,
@@ -1271,7 +1462,7 @@ internal object HydraxPure {
                 okHttpMaxRequests = 16,
                 okHttpMaxRequestsPerHost = 6
             )
-            heapMb <= 288L -> MemoryProfile(
+            effectiveHeapMb <= 288L -> MemoryProfile(
                 cacheMaxBytes = 26L * 1024 * 1024,
                 poolMaxSpareBuffers = 2,
                 prefetchMin = 2,
@@ -1283,7 +1474,7 @@ internal object HydraxPure {
                 okHttpMaxRequests = 24,
                 okHttpMaxRequestsPerHost = 8
             )
-            heapMb <= 512L -> MemoryProfile(
+            effectiveHeapMb <= 512L -> MemoryProfile(
                 cacheMaxBytes = 44L * 1024 * 1024,
                 poolMaxSpareBuffers = 3,
                 prefetchMin = 2,
@@ -1342,10 +1533,16 @@ internal object HydraxPure {
         }
     }
 
-    /** Safely strips subdomain prefix when present (e.g. "www.example.com" -> "example.com", "example.com" -> "example.com"). */
+    /** Safely strips optional scheme/path and subdomain prefix (e.g. "https://www.example.com/" -> "example.com"). */
     fun normalizeBaseDomain(domain: String): String {
-        val trimmed = domain.trim().trimEnd('.')
-        return if (trimmed.count { it == '.' } >= 2) trimmed.substringAfter('.') else trimmed
+        val noScheme = domain.trim()
+            .substringAfter("://", domain.trim())
+            .substringBefore('/')
+            .substringBefore('?')
+            .substringBefore('#')
+            .trim()
+            .trimEnd('.')
+        return if (noScheme.count { it == '.' } >= 2) noScheme.substringAfter('.') else noScheme
     }
 
     /** RFC 7233 byte-range parser supporting `bytes=start-end`, `bytes=start-`, and suffix `bytes=-N`. */
@@ -1425,12 +1622,17 @@ internal object HydraxPure {
     fun detectCorrectTotalSize(
         declaredTotalSize: Long,
         seg0: ProgressiveSegment,
+        timeoutMs: Long = 45_000L,
         onWarn: ((String) -> Unit)? = null
     ): DetectionResult {
         return try {
-            val firstAvail = seg0.awaitAtLeast(minOf(32, seg0.expectedLen))
+            val needFirst = minOf(32, seg0.expectedLen)
+            val firstAvail = seg0.awaitAtLeast(needFirst, timeoutMs)
+            if (firstAvail < needFirst && !seg0.isComplete) {
+                return DetectionResult.Incomplete
+            }
             if (firstAvail < 32) {
-                return if (seg0.isFailed) DetectionResult.Incomplete else DetectionResult.NoCorrection
+                return DetectionResult.NoCorrection
             }
             val data = seg0.data
             if (!boxTypeEquals(data, 4, "ftyp")) return DetectionResult.NoCorrection
@@ -1445,9 +1647,9 @@ internal object HydraxPure {
             var moovBoxEnd = -1
 
             while (offset + 8 <= seg0.expectedLen) {
-                val avail = seg0.awaitAtLeast(offset + 8)
+                val avail = seg0.awaitAtLeast(offset + 8, timeoutMs)
                 if (avail < offset + 8) {
-                    return if (seg0.isFailed) DetectionResult.Incomplete else DetectionResult.NoCorrection
+                    return if (seg0.isFailed || !seg0.isComplete) DetectionResult.Incomplete else DetectionResult.NoCorrection
                 }
                 val boxSize32 = readUInt32BE(data, offset)
                 if (boxTypeEquals(data, offset + 4, "mdat")) {
@@ -1458,9 +1660,9 @@ internal object HydraxPure {
                     }
                     if (boxSize32 == 1L) {
                         if (offset + 16 > seg0.expectedLen) return DetectionResult.NoCorrection
-                        val largeAvail = seg0.awaitAtLeast(offset + 16)
+                        val largeAvail = seg0.awaitAtLeast(offset + 16, timeoutMs)
                         if (largeAvail < offset + 16) {
-                            return if (seg0.isFailed) DetectionResult.Incomplete else DetectionResult.NoCorrection
+                            return if (seg0.isFailed || !seg0.isComplete) DetectionResult.Incomplete else DetectionResult.NoCorrection
                         }
                         mdatDeclaredSize = readUInt64BE(data, offset + 8)
                         mdatHasLargeSize = true
@@ -1497,8 +1699,9 @@ internal object HydraxPure {
                 val moovContentStart = if (moovBoxStart >= 0) moovBoxStart + 8 else ftypSize.toInt() + 8
                 val moovLimit = if (moovBoxEnd > moovContentStart) moovBoxEnd else offset
                 if (moovLimit <= moovContentStart) return DetectionResult.NoCorrection
-                val moovAvail = seg0.awaitAtLeast(minOf(moovLimit, seg0.expectedLen))
-                if (moovAvail < minOf(moovLimit, seg0.expectedLen) && seg0.isFailed) {
+                val moovTarget = minOf(moovLimit, seg0.expectedLen)
+                val moovAvail = seg0.awaitAtLeast(moovTarget, timeoutMs)
+                if (moovAvail < moovTarget && (seg0.isFailed || !seg0.isComplete)) {
                     return DetectionResult.Incomplete
                 }
                 val moovEnd = minOf(moovLimit, moovAvail)
@@ -1940,7 +2143,7 @@ object HydraxExtractor {
             HydraxInterceptor.registerDomainPool(primaryBaseUrl, md5Id, resId, size, allBaseUrls)
 
             val relayUrl = buildRelayUrl(primaryBaseUrl, md5Id, resId, size)
-            val quality = source.label?.filter { it.isDigit() }?.toIntOrNull() ?: Qualities.Unknown.value
+            val quality = parseStreamQuality(source.label) ?: Qualities.Unknown.value
 
             newExtractorLink(
                 providerName,
@@ -2009,7 +2212,7 @@ object HydraxExtractor {
     }
 
     private fun parseQuality(label: String?): Int =
-        label?.filter { it.isDigit() }?.toIntOrNull() ?: 0
+        parseStreamQuality(label) ?: 0
 
     private fun buildRelayUrl(baseUrl: String, md5Id: Int, resId: Int, size: Long): String {
         val builder = "https://$RELAY_HOST/video.mp4".toHttpUrlOrNull()!!.newBuilder()
@@ -2044,10 +2247,11 @@ object HydraxInterceptor : Interceptor {
 
     private val MEDIA_TYPE_MP4 = "video/mp4".toMediaTypeOrNull()
 
-    // Auto-scale LRU cache, prefetch window, and pools to device JVM heap & CPU count (32-bit TV safe).
+    // Auto-scale LRU cache, prefetch window, and pools to device JVM heap, real physical RAM, & CPU count.
     private val memoryProfile: HydraxPure.MemoryProfile = HydraxPure.computeMemoryProfile(
         heapMb = Runtime.getRuntime().maxMemory() / (1024L * 1024L),
-        cpuCores = Runtime.getRuntime().availableProcessors()
+        cpuCores = Runtime.getRuntime().availableProcessors(),
+        totalSystemRamMb = MemoryPressureGuard.totalSystemRamMb()
     )
     private val segmentCacheMaxBytes: Long = memoryProfile.cacheMaxBytes
 
@@ -2457,13 +2661,16 @@ object HydraxInterceptor : Interceptor {
             activeVideoKey = vKey
             activeSegIndex = index
             isSequentialStep = (prevKey == vKey && prevIdx >= 0 && (index == prevIdx || index == prevIdx + 1))
-            // Free full pipe immediately when user seeks away, advances past abandoned seeks, or switches videos.
-            if (prevKey != null && (prevKey != vKey || index != prevIdx)) {
-                if (prevKey != vKey || kotlin.math.abs(index - prevIdx) > 1) {
-                    val preserveSeg0 = (prevKey == vKey && prevIdx == 0 && index >= lastSegIdx - 2)
+            // Free full pipe immediately when user resumes mid-episode (prevKey == null && index > 1),
+            // seeks away, advances past abandoned seeks, or switches videos.
+            if ((prevKey == null && index > 1) ||
+                (prevKey != null && (prevKey != vKey || index != prevIdx))
+            ) {
+                if (prevKey == null || prevKey != vKey || kotlin.math.abs(index - prevIdx) > 1) {
+                    val preserveSeg0 = (prevKey == vKey && prevIdx == 0 && index >= lastSegIdx - 2 && moovPrefixGet(vKey) == null)
                     cancelStalePrefetches(vKey, index, prefetchAhead, preserveSeg0 = preserveSeg0)
                     // When switching episodes/videos, immediately release previous episode's 2 MiB LOS buffers.
-                    if (prevKey != vKey) {
+                    if (prevKey != null && prevKey != vKey) {
                         segmentCache.evictNotMatchingPrefix("$vKey|")
                     }
                 } else {
@@ -2505,7 +2712,8 @@ object HydraxInterceptor : Interceptor {
     private fun cancelBehindPlayback(vKey: String, newIdx: Int) {
         val prefix = "$vKey|"
         for ((k, seg) in inflight) {
-            if (seg.activeReaderCount > 0 || seg.isPinnedPrefetch || !k.startsWith(prefix)) continue
+            // Same-video warm-up seg0 MUST be cancellable once playback moves past it (only tail moov stays pinned).
+            if (seg.activeReaderCount > 0 || seg.isTailMoovPrefetch || !k.startsWith(prefix)) continue
             val segIdx = k.substring(prefix.length).toIntOrNull() ?: continue
             if (segIdx < newIdx) {
                 val nearlyDone = seg.expectedLen > 0 && seg.availableBytes >= (seg.expectedLen * 7) / 10
@@ -2569,13 +2777,19 @@ object HydraxInterceptor : Interceptor {
     ) {
         val prefix = "$newVKey|"
         for ((k, seg) in inflight) {
-            // Never cancel a segment currently being read by ExoPlayer or an intentional next-ep warm-up.
-            if (seg.activeReaderCount > 0 || seg.isWarmUpPrefetch) continue
-            val isStale = if (!k.startsWith(prefix)) {
+            // Never cancel a segment currently being read by ExoPlayer.
+            // Protect cross-episode next-ep warm-ups (!sameVideo), but DO cancel stale same-video
+            // seg0 warm-ups when the user resumes mid-episode or seeks away (unless preserveSeg0).
+            if (seg.activeReaderCount > 0) continue
+            val sameVideo = k.startsWith(prefix)
+            if (!sameVideo && seg.isWarmUpPrefetch) continue
+            val isStale = if (!sameVideo) {
                 true
             } else if (seg.isTailMoovPrefetch) {
-                // Keep speculative tail moov prefetch alive while probing the same video.
-                false
+                // Keep speculative tail moov prefetch alive while probing seg0/seg1; once playback
+                // advances into the video (newIdx >= 2) far from the tail, cancel unused extra tail segs.
+                val segIdx = k.substring(prefix.length).toIntOrNull()
+                newIdx >= 2 && (segIdx == null || kotlin.math.abs(segIdx - newIdx) > ahead + 2)
             } else {
                 val segIdx = k.substring(prefix.length).toIntOrNull()
                 if (preserveSeg0 && segIdx == 0) {
@@ -2841,7 +3055,21 @@ object HydraxInterceptor : Interceptor {
         }
 
         val isAbandoned: () -> Boolean = {
-            target.activeReaderCount <= 0 && !target.isPinnedPrefetch && isStalePrefetch(vKey, index)
+            if (target.activeReaderCount > 0) {
+                false
+            } else if (target.isTailMoovPrefetch) {
+                val curKey = activeVideoKey
+                val curIdx = activeSegIndex
+                curKey != null && curKey == vKey && curIdx >= 2 &&
+                    kotlin.math.abs(index - curIdx) > adaptivePrefetch.currentAhead() + 2
+            } else {
+                val curKey = activeVideoKey
+                if (target.isWarmUpPrefetch && curKey != null && curKey != vKey) {
+                    false // Protect next-episode warm-up while current episode plays.
+                } else {
+                    isStalePrefetch(vKey, index)
+                }
+            }
         }
         var startAttempt = 0
         var lastPermanentHttpCode = 0
@@ -2915,7 +3143,7 @@ object HydraxInterceptor : Interceptor {
             // Abort immediately if this prefetch or abandoned 0-reader seek became stale.
             val staleNow = target.isFailed ||
                 (target.cancelled && target.activeReaderCount <= 0) ||
-                (!target.isPinnedPrefetch && target.activeReaderCount <= 0 && isStalePrefetch(vKey, index))
+                isAbandoned()
             if (staleNow) {
                 target.markFailed()
                 return
@@ -3023,8 +3251,21 @@ object HydraxInterceptor : Interceptor {
                     target.markFailed()
                     return
                 }
+                if (outcome == StreamOutcome.PERMANENT_ERROR && hOutcome == StreamOutcome.PERMANENT_ERROR &&
+                    candidates.size <= 2
+                ) {
+                    target.terminalHttpCode = firedRescue.permHttpCode.get().takeIf { it != 0 } ?: lastPermanentHttpCode
+                    target.markFailed()
+                    return
+                }
             }
 
+            if (outcome == StreamOutcome.OK) {
+                // markComplete() returned false only because target was concurrently cancelled/failed;
+                // never penalize a healthy mirror or sleep/retry on a cancelled segment!
+                target.markFailed()
+                return
+            }
             if (outcome != StreamOutcome.LOST_HEDGE) {
                 hostHealth.recordFailure(candidateBase)
             }
@@ -3090,7 +3331,21 @@ object HydraxInterceptor : Interceptor {
         val backupUrl = "$backupBase/sora/$serverTotalSize/$token"
         val vKey = videoKey(baseUrl, md5Id, resId, serverTotalSize)
         val isAbandoned: () -> Boolean = {
-            target.activeReaderCount <= 0 && !target.isPinnedPrefetch && isStalePrefetch(vKey, index)
+            if (target.activeReaderCount > 0) {
+                false
+            } else if (target.isTailMoovPrefetch) {
+                val curKey = activeVideoKey
+                val curIdx = activeSegIndex
+                curKey != null && curKey == vKey && curIdx >= 2 &&
+                    kotlin.math.abs(index - curIdx) > adaptivePrefetch.currentAhead() + 2
+            } else {
+                val curKey = activeVideoKey
+                if (target.isWarmUpPrefetch && curKey != null && curKey != vKey) {
+                    false
+                } else {
+                    isStalePrefetch(vKey, index)
+                }
+            }
         }
 
         val future = runCatching {
@@ -3122,7 +3377,8 @@ object HydraxInterceptor : Interceptor {
                                 onUrgentMidpoint = {
                                     unleashDeferredLookahead(baseUrl, md5Id, resId, serverTotalSize, vKey, index)
                                 },
-                                isAbandoned = isAbandoned
+                                isAbandoned = isAbandoned,
+                                permHttpCodeOut = rescue.permHttpCode
                             )
                             rescue.elapsedMs.set(maxOf(1L, (System.nanoTime() - hStartNs) / 1_000_000L))
                             rescue.ttfbMs.set(hTtfb.get())
@@ -3295,7 +3551,9 @@ object HydraxInterceptor : Interceptor {
             return HedgeAttemptResult.BOTH_FAILED
         }
 
-        if (pOutcome == StreamOutcome.ABORTED_STALE || (target.cancelled && target.activeReaderCount <= 0)) {
+        if (pOutcome == StreamOutcome.OK || pOutcome == StreamOutcome.ABORTED_STALE ||
+            (target.cancelled && target.activeReaderCount <= 0)
+        ) {
             return HedgeAttemptResult.ABORTED
         }
         hostHealth.recordFailure(primaryBase)
@@ -3388,11 +3646,15 @@ object HydraxInterceptor : Interceptor {
                         val firstN = input.read(firstChunk, 0, minOf(firstChunk.size, expectedLen))
                         if (firstN <= 0) return StreamOutcome.RETRYABLE_ERROR
                         ttfbOut?.compareAndSet(-1L, maxOf(1L, (System.nanoTime() - callStartNs) / 1_000_000L))
+                        if (target.isFailed || (target.cancelled && target.activeReaderCount <= 0) || isAbandoned?.invoke() == true) {
+                            return StreamOutcome.ABORTED_STALE
+                        }
                         if (!claimLock.compareAndSet(false, true)) {
                             return StreamOutcome.LOST_HEDGE
                         }
                         wonClaim = true
                         cancelPeer?.invoke()
+                        if (target.isFailed) return StreamOutcome.ABORTED_STALE
                         val dst = target.data
                         System.arraycopy(firstChunk, 0, dst, 0, firstN)
                         totalRead = firstN
@@ -3401,6 +3663,12 @@ object HydraxInterceptor : Interceptor {
                         lastPublished = totalRead
                     }
 
+                    if (target.isFailed || ((call.isCanceled() || target.cancelled) && target.activeReaderCount <= 0) ||
+                        isAbandoned?.invoke() == true
+                    ) {
+                        call.cancel()
+                        return StreamOutcome.ABORTED_STALE
+                    }
                     // Allocate backing 2 MiB array only after HTTP 200 & Content-Length (and hedge win) pass.
                     val targetData = target.data
                     while (true) {
@@ -3482,7 +3750,11 @@ object HydraxInterceptor : Interceptor {
             if (claimLock != null && !wonClaim && claimLock.get()) {
                 return StreamOutcome.LOST_HEDGE
             }
-            if (target.isFailed || (target.activeReaderCount <= 0 && (target.cancelled || target.isPrefetch) && e is IOException)) {
+            // Only treat IOException on a 0-reader prefetch as ABORTED_STALE when it was actually
+            // cancelled or became stale — transient mirror timeouts/resets MUST fail over!
+            if (target.isFailed || (target.activeReaderCount <= 0 &&
+                (target.cancelled || isAbandoned?.invoke() == true) && e is IOException)
+            ) {
                 hyLogD(TAG) { "streamSegment: segIndex=$index cancelled/aborted: ${e.message}" }
                 return StreamOutcome.ABORTED_STALE
             }
@@ -3644,7 +3916,8 @@ object HydraxInterceptor : Interceptor {
     ) : Source {
 
         private val vKey = videoKey(baseUrl, md5Id, resId, serverTotalSize)
-        @Volatile private var closed = false
+        private val closed = AtomicBoolean(false)
+        private val activeSegLock = Any()
         private var currentPos = startByte
         private var activeSeg: ProgressiveSegment? = null
         private var activeSegIndex: Int = -1
@@ -3655,12 +3928,16 @@ object HydraxInterceptor : Interceptor {
         private var cachedMdatHeader: ByteArray? = null
 
         private fun detachActiveSeg() {
-            val prevSeg = activeSeg
-            val prevIdx = activeSegIndex
-            activeSeg = null
-            activeSegIndex = -1
-            nextHalfChecked = false
-            nextUrgentChecked = false
+            val prevSeg: ProgressiveSegment?
+            val prevIdx: Int
+            synchronized(activeSegLock) {
+                prevSeg = activeSeg
+                prevIdx = activeSegIndex
+                activeSeg = null
+                activeSegIndex = -1
+                nextHalfChecked = false
+                nextUrgentChecked = false
+            }
             if (prevSeg != null) {
                 prevSeg.detachReader()
                 if (prevIdx >= 0 && !prevSeg.isComplete && !prevSeg.isPinnedPrefetch && prevSeg.activeReaderCount == 0) {
@@ -3677,7 +3954,7 @@ object HydraxInterceptor : Interceptor {
         }
 
         override fun read(sink: Buffer, byteCount: Long): Long {
-            if (closed || currentPos > endByteInclusive || byteCount <= 0L) return -1L
+            if (closed.get() || currentPos > endByteInclusive || byteCount <= 0L) return -1L
 
             val insertAt = mdatInsertOffset
             // Case 1: inside virtual 8-byte inserted `mdat` header
@@ -3721,9 +3998,10 @@ object HydraxInterceptor : Interceptor {
                 }
             }
 
-            var seg = activeSeg
+            var seg = synchronized(activeSegLock) { activeSeg }
             if (seg == null || segIndex != activeSegIndex || posInSeg != activeSegOffset || activeSegOffset >= activeSegLimit) {
                 detachActiveSeg()
+                if (closed.get()) return -1L
                 seg = getOrStartSegment(
                     baseUrl, md5Id, resId, serverTotalSize, segIndex,
                     prefetchAhead = adaptivePrefetch.currentAhead(),
@@ -3737,15 +4015,26 @@ object HydraxInterceptor : Interceptor {
                     Log.e(TAG, "SegmentSource.read: segIndex=$segIndex ngoài phạm vi (serverPos=$serverPos serverTotalSize=$serverTotalSize)")
                     return -1L
                 }
-                activeSeg = seg
-                activeSegIndex = segIndex
-                activeSegOffset = posInSeg
-                nextHalfChecked = (posInSeg >= FRAGMENT_SIZE / 2)
-                nextUrgentChecked = (posInSeg >= (FRAGMENT_SIZE * 3) / 4)
-                activeSegLimit = if (insertAt != null && currentPos < insertAt) {
-                    minOf(seg.expectedLen, (insertAt - segStart).toInt())
-                } else {
-                    seg.expectedLen
+                val adopted = synchronized(activeSegLock) {
+                    if (closed.get()) {
+                        false
+                    } else {
+                        activeSeg = seg
+                        activeSegIndex = segIndex
+                        activeSegOffset = posInSeg
+                        nextHalfChecked = (posInSeg >= FRAGMENT_SIZE / 2)
+                        nextUrgentChecked = (posInSeg >= (FRAGMENT_SIZE * 3) / 4)
+                        activeSegLimit = if (insertAt != null && currentPos < insertAt) {
+                            minOf(seg.expectedLen, (insertAt - segStart).toInt())
+                        } else {
+                            seg.expectedLen
+                        }
+                        true
+                    }
+                }
+                if (!adopted) {
+                    seg.detachReader()
+                    return -1L
                 }
             }
 
@@ -3766,7 +4055,8 @@ object HydraxInterceptor : Interceptor {
             if (toWrite <= 0) return -1L
 
             if (!seg.copyToSink(activeSegOffset, toWrite, sink)) {
-                return -1L
+                if (closed.get()) return -1L
+                throw IOException("Hydrax: buffer segment $segIndex đã bị thu hồi tại $activeSegOffset/${seg.expectedLen}")
             }
             activeSegOffset += toWrite
             currentPos += toWrite
@@ -3791,8 +4081,7 @@ object HydraxInterceptor : Interceptor {
         override fun timeout(): Timeout = Timeout.NONE
 
         override fun close() {
-            if (!closed) {
-                closed = true
+            if (closed.compareAndSet(false, true)) {
                 detachActiveSeg()
                 cachedMdatHeader = null
             }

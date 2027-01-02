@@ -958,4 +958,132 @@ class HydraxExtractorTest {
         tracker.recordSuccess(slow, bytes = 2_097_152L, durationMs = 4_000L, ttfbMs = 700L)
         assertEquals(listOf(fast, slow), tracker.orderCandidates(listOf(slow, fast)))
     }
+
+    @Test
+    fun `MemoryPressureGuard parses real TCL 2_4GB Android TV proc meminfo and classifies RAM plus zRAM pressure accurately`() {
+        val tclMemInfo = """
+            MemTotal:        2450432 kB
+            MemFree:          141312 kB
+            MemAvailable:     683460 kB
+            Buffers:           12288 kB
+            Cached:           757392 kB
+            SwapCached:        24576 kB
+            SwapTotal:        916480 kB
+            SwapFree:         291840 kB
+        """.trimIndent()
+
+        val parsed = MemoryPressureGuard.parseProcMemInfo(tclMemInfo)!!
+        assertEquals(2_450_432L, parsed.memTotalKb)
+        assertEquals(683_460L, parsed.memAvailableKb)
+        assertEquals(916_480L, parsed.swapTotalKb)
+        assertEquals(291_840L, parsed.swapFreeKb)
+
+        // Real TCL TV steady state (667 MB available, 285/895 MB zRAM free) MUST stay NORMAL!
+        assertEquals(MemoryPressureGuard.PressureLevel.NORMAL, MemoryPressureGuard.assessSystemMemory(parsed))
+        assertFalse(MemoryPressureGuard.isSevereSystemMemory(parsed))
+
+        // Low MemAvailable (< 320 MB) -> ELEVATED; (< 180 MB) -> CRITICAL; (< 110 MB) -> severe
+        val lowAvailElevated = parsed.copy(memAvailableKb = 300L * 1024L)
+        assertEquals(MemoryPressureGuard.PressureLevel.ELEVATED, MemoryPressureGuard.assessSystemMemory(lowAvailElevated))
+        assertFalse(MemoryPressureGuard.isSevereSystemMemory(lowAvailElevated))
+
+        val lowAvailCritical = parsed.copy(memAvailableKb = 170L * 1024L)
+        assertEquals(MemoryPressureGuard.PressureLevel.CRITICAL, MemoryPressureGuard.assessSystemMemory(lowAvailCritical))
+        assertFalse(MemoryPressureGuard.isSevereSystemMemory(lowAvailCritical))
+
+        val lowAvailSevere = parsed.copy(memAvailableKb = 100L * 1024L)
+        assertEquals(MemoryPressureGuard.PressureLevel.CRITICAL, MemoryPressureGuard.assessSystemMemory(lowAvailSevere))
+        assertTrue(MemoryPressureGuard.isSevereSystemMemory(lowAvailSevere))
+
+        // Tight zRAM swap (< 140 MB free with < 450 MB avail -> ELEVATED; < 64 MB free with < 300 MB avail -> CRITICAL)
+        val zramElevated = parsed.copy(memAvailableKb = 400L * 1024L, swapFreeKb = 100L * 1024L)
+        assertEquals(MemoryPressureGuard.PressureLevel.ELEVATED, MemoryPressureGuard.assessSystemMemory(zramElevated))
+        val zramCritical = parsed.copy(memAvailableKb = 250L * 1024L, swapFreeKb = 50L * 1024L)
+        assertEquals(MemoryPressureGuard.PressureLevel.CRITICAL, MemoryPressureGuard.assessSystemMemory(zramCritical))
+        val zramSevere = parsed.copy(memAvailableKb = 180L * 1024L, swapFreeKb = 20L * 1024L)
+        assertTrue(MemoryPressureGuard.isSevereSystemMemory(zramSevere))
+
+        // API 21 kernel without MemAvailable falls back cleanly to MemFree + Buffers + Cached
+        val legacyKernel = """
+            MemTotal:        1048576 kB
+            MemFree:           65536 kB
+            Buffers:           16384 kB
+            Cached:           131072 kB
+            SwapTotal:             0 kB
+            SwapFree:              0 kB
+        """.trimIndent()
+        val legacyParsed = MemoryPressureGuard.parseProcMemInfo(legacyKernel)!!
+        assertEquals(212_992L, legacyParsed.memAvailableKb)
+        assertEquals(MemoryPressureGuard.PressureLevel.NORMAL, MemoryPressureGuard.assessSystemMemory(legacyParsed))
+        assertEquals(
+            MemoryPressureGuard.PressureLevel.CRITICAL,
+            MemoryPressureGuard.combineLevels(MemoryPressureGuard.PressureLevel.NORMAL, MemoryPressureGuard.PressureLevel.CRITICAL)
+        )
+
+        // Vendor kernel with 40 extra lines before SwapTotal/SwapFree still parses swap accurately
+        val paddedMemInfo = buildString {
+            append("MemTotal:        2450432 kB\n")
+            append("MemFree:          141312 kB\n")
+            append("MemAvailable:     250000 kB\n")
+            for (i in 1..40) append("VendorCustom$i:        1024 kB\n")
+            append("SwapTotal:        916480 kB\n")
+            append("SwapFree:          50000 kB\n")
+        }
+        val paddedParsed = MemoryPressureGuard.parseProcMemInfo(paddedMemInfo)!!
+        assertEquals(916_480L, paddedParsed.swapTotalKb)
+        assertEquals(50_000L, paddedParsed.swapFreeKb)
+        assertEquals(MemoryPressureGuard.PressureLevel.CRITICAL, MemoryPressureGuard.assessSystemMemory(paddedParsed))
+    }
+
+    @Test
+    fun `HydraxPure computeMemoryProfile caps largeHeap TVs using real physical RAM (TCL 2_4GB TV calibration)`() {
+        // TCL Android TV: largeHeap=512 MB, real MemTotal=2393 MB -> capped to 288L tier (26 MB)
+        val tclTv = HydraxPure.computeMemoryProfile(heapMb = 512L, cpuCores = 4, totalSystemRamMb = 2393L)
+        assertEquals(26L * 1024 * 1024, tclTv.cacheMaxBytes)
+        assertEquals(2, tclTv.poolMaxSpareBuffers)
+        assertEquals(3, tclTv.prefetchDefault)
+        assertEquals(5, tclTv.prefetchMax)
+
+        // 1.5 GB TV with largeHeap=512 MB -> capped to 192L tier (14 MB)
+        val lowTv = HydraxPure.computeMemoryProfile(heapMb = 512L, cpuCores = 4, totalSystemRamMb = 1536L)
+        assertEquals(14L * 1024 * 1024, lowTv.cacheMaxBytes)
+
+        // 8 GB flagship -> uncapped (72 MB)
+        val flagship = HydraxPure.computeMemoryProfile(heapMb = 768L, cpuCores = 8, totalSystemRamMb = 8192L)
+        assertEquals(72L * 1024 * 1024, flagship.cacheMaxBytes)
+    }
+
+    @Test
+    fun `HydraxPure normalizeBaseDomain strips optional scheme, path, and subdomain safely`() {
+        assertEquals("example.com", HydraxPure.normalizeBaseDomain("https://www.example.com/"))
+        assertEquals("example.com", HydraxPure.normalizeBaseDomain("http://cdn.example.com/path?a=1"))
+        assertEquals("example.com", HydraxPure.normalizeBaseDomain("www.example.com."))
+        assertEquals("example.com", HydraxPure.normalizeBaseDomain("example.com"))
+    }
+
+    @Test
+    fun `HydraxPure detectCorrectTotalSize returns Incomplete on timeout instead of caching false NoCorrection`() {
+        val stalledSeg0 = ProgressiveSegment(expectedLen = 2048, isPrefetch = false)
+        // 0 bytes published, never completes or fails -> times out cleanly as Incomplete!
+        val result = HydraxPure.detectCorrectTotalSize(
+            declaredTotalSize = 10_000_000L,
+            seg0 = stalledSeg0,
+            timeoutMs = 25L
+        )
+        assertEquals(HydraxPure.DetectionResult.Incomplete, result)
+        stalledSeg0.finishLoader()
+    }
+
+    @Test
+    fun `ProgressiveSegment promoteToUrgent clears warmUp and tailMoov pins`() {
+        val seg = ProgressiveSegment(expectedLen = 1024, isPrefetch = true).apply {
+            isWarmUpPrefetch = true
+            isTailMoovPrefetch = true
+        }
+        assertTrue(seg.promoteToUrgent())
+        assertFalse(seg.isWarmUpPrefetch)
+        assertFalse(seg.isTailMoovPrefetch)
+        assertFalse(seg.isPinnedPrefetch)
+        seg.finishLoader()
+    }
 }

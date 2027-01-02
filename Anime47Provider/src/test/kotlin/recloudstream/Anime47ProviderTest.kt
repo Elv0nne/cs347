@@ -255,4 +255,115 @@ class Anime47ProviderTest {
         assertNull(extractHostFast(""))
         assertNull(extractHostFast("https:///no-host"))
     }
+
+    @Test
+    fun `parseEpisodeSortKey and formatEpisodeLabel handle integer, fractional, and special episodes cleanly`() {
+        assertEquals(12.0 to 12, parseEpisodeSortKey("12"))
+        assertEquals(12.5 to 12, parseEpisodeSortKey("12.5"))
+        assertEquals(Double.MAX_VALUE to null, parseEpisodeSortKey("OVA"))
+        assertEquals(Double.MAX_VALUE to 1, parseEpisodeSortKey("Special 1"))
+        assertEquals(Double.MAX_VALUE to null, parseEpisodeSortKey("  "))
+
+        assertEquals("Tập 12", formatEpisodeLabel("12"))
+        assertEquals("Tập 12", formatEpisodeLabel("12.0"))
+        assertEquals("Tập 12.5", formatEpisodeLabel("12.5"))
+        assertEquals("OVA", formatEpisodeLabel("OVA"))
+
+        val sorted = listOf("OVA", "13", "12.5", "2", "12", "1")
+            .sortedWith(compareBy<String> { parseEpisodeSortKey(it).first }.thenBy { it })
+        assertEquals(listOf("1", "2", "12", "12.5", "13", "OVA"), sorted)
+    }
+
+    @Test
+    fun `streamServerTier prioritizes HY (0) over FE (1) over Backup and external embeds (2)`() {
+        assertEquals(0, streamServerTier("https://abysscdn.com/?v=abc123", "HY"))
+        assertEquals(0, streamServerTier("https://short.ink/xyz", "Hydrax"))
+        assertEquals(1, streamServerTier("https://pl.vlogphim.net/file/hash?sig=1", "FE"))
+        assertEquals(1, streamServerTier("https://pl.vlogphim.net/m3u8/1/1080", "FE"))
+        assertEquals(2, streamServerTier("https://pl.vlogphim.net/file/hash2", "Backup"))
+        assertEquals(2, streamServerTier("https://drive.google.com/file/d/123/preview", "Dr"))
+        assertEquals(2, streamServerTier("https://youtube.com/embed/abc", "YT"))
+    }
+
+    @Test
+    fun `parseStreamQuality handles HY text labels and fps suffixes accurately`() {
+        assertEquals(1080, parseStreamQuality("Full HD"))
+        assertEquals(1080, parseStreamQuality("FHD"))
+        assertEquals(1080, parseStreamQuality("1080p 60fps"))
+        assertEquals(720, parseStreamQuality("HD"))
+        assertEquals(480, parseStreamQuality("SD"))
+        assertEquals(2160, parseStreamQuality("4K UHD"))
+    }
+
+    @Test
+    fun `parseStreamQuality handles codec prefixes, WxH dimensions, 2K, and fps-prefixed labels accurately`() {
+        assertEquals(1080, parseStreamQuality("MP4 1080p"))
+        assertEquals(1080, parseStreamQuality("x264 1080p"))
+        assertEquals(720, parseStreamQuality("H264 720p"))
+        assertEquals(1080, parseStreamQuality("Server 1 - 1080p"))
+        assertEquals(1080, parseStreamQuality("60fps 1080p"))
+        assertEquals(1080, parseStreamQuality("1920x1080"))
+        assertEquals(1080, parseStreamQuality("1440x1080"))
+        assertEquals(720, parseStreamQuality("1280x720"))
+        assertEquals(1440, parseStreamQuality("2K"))
+        assertEquals(1440, parseStreamQuality("QHD"))
+        assertNull(parseStreamQuality("x264"))
+    }
+
+    @Test
+    fun `normalizeEpisodeGroupKey merges zero-padded and decimal-zero episodes and sorts specials naturally`() {
+        assertEquals("1", normalizeEpisodeGroupKey("1"))
+        assertEquals("1", normalizeEpisodeGroupKey("01"))
+        assertEquals("1", normalizeEpisodeGroupKey("1.0"))
+        assertEquals("12.5", normalizeEpisodeGroupKey("12.50"))
+        assertEquals("12.5", normalizeEpisodeGroupKey("012.50"))
+        assertEquals("OVA 2", normalizeEpisodeGroupKey(" OVA 2 "))
+
+        assertEquals("Tập 1", formatEpisodeLabel("01"))
+        assertEquals("Tập 12.5", formatEpisodeLabel("12.50"))
+
+        val sorted = listOf("OVA 10", "OVA 2", "12.5", "01", "2")
+            .map { normalizeEpisodeGroupKey(it) }
+            .sortedWith(
+                compareBy<String> { parseEpisodeSortKey(it).first }
+                    .thenBy { parseEpisodeSortKey(it).second ?: Int.MAX_VALUE }
+                    .thenBy { it }
+            )
+        assertEquals(listOf("1", "2", "12.5", "OVA 2", "OVA 10"), sorted)
+    }
+
+    @Test
+    fun `HY-first emission order beats FE at every matching quality under CloudStream stable sort`() {
+        // Mirrors Elv0nne/recloudstream VideoState.sortLinks() + QualityDataHelper.getLinkPriority():
+        // Qualities default priorities: P1080=6, P720=5, P480=4, P360=3; DEFAULT_SOURCE_PRIORITY=1.
+        data class SimLink(val server: String, val quality: Int)
+        fun qualityPriority(q: Int): Int = when (q) {
+            2160 -> 8; 1440 -> 7; 1080 -> 6; 720 -> 5; 480 -> 4; 360 -> 3; 240 -> 2; else -> 4
+        }
+
+        // Emitted in our deterministic order: HY links first (highest first), then split FE links.
+        val emitted = listOf(
+            SimLink("HY", 1080),
+            SimLink("HY", 720),
+            SimLink("HY", 360),
+            SimLink("FE", 1080),
+            SimLink("FE", 720),
+            SimLink("FE", 480),
+            SimLink("FE", 360)
+        )
+        val sortedByHostApp = emitted.sortedBy { -(qualityPriority(it.quality) + 1) }
+        assertEquals(SimLink("HY", 1080), sortedByHostApp.first())
+        assertEquals(
+            listOf(
+                SimLink("HY", 1080),
+                SimLink("FE", 1080),
+                SimLink("HY", 720),
+                SimLink("FE", 720),
+                SimLink("FE", 480),
+                SimLink("HY", 360),
+                SimLink("FE", 360)
+            ),
+            sortedByHostApp
+        )
+    }
 }

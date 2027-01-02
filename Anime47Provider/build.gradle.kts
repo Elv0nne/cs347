@@ -4,7 +4,7 @@
 // build lại project. Hãy đối chiếu với repo mẫu (ví dụ CloudstreamExtensions) và điều
 // chỉnh version/dependency nếu cần.
 
-version = 23 // Deep zero-latency seek & streaming: exact-goal Dekker wakeups, seek-first exclusive bandwidth gating, promoted-prefetch rescue hedging & dynamic trickle abort, TTFB sub-second hedging, FE bucketed zero-alloc buffer pool + dedicated playlist pool + redirect-safe URI rewrite, HY single-mirror hedge + non-faststart tail moov prefetch + preLoadNextLinks isolation, proactive /auth/refresh-token + ComponentCallbacks2 TV RAM trim
+version = 24 // Deep bug audit & fixes (atomic SegmentSource/FeSegmentSource close, prefetch failover retry on IOException, feVideoInterceptor mid-skip IOException close+rethrow, non-2xx API cache guard, /auth/login response close, timeout-safe MP4 detect, same-playlist warmUp cancellation on seek, redirect-safe playlist index, fractional episode/score resilience), TCL 2.4GB TV real /proc/meminfo RAM+zRAM calibration, strict HY-first server priority ordering, and FE multi-quality splitting matching HY
 
 cloudstream {
     // Mô tả hiển thị trong app CloudStream
